@@ -1,0 +1,52 @@
+# Copy to debugger.toml (it is not in git) and keep what differs on your
+# machine. Every key of DEFAULTS in dbg/config.py can be set; tables are
+# merged. A path may start with ~ or be relative to this folder.
+
+# The Steam library that holds the game. Left out, it is found by itself: the
+# libraries Steam lists are searched for Don't Starve Together and for its
+# dedicated server. The environment variable STEAM_LIBRARY overrides it.
+# steam_library = "~/.local/share/Steam"
+
+# Klei user ids that are admins on the rig's server: yours, to have the
+# console in a client (the id is in the game's client_log.txt after a login).
+admins = ["KU_xxxxxxxx"]
+
+character = "wilson"
+default_profile = "good"
+
+# The rig's own subnet (a network namespace with one address per client).
+# Change both when 10.99.0.0/24 is taken on your machine, by a VPN say.
+# host_ip = "10.99.0.1"
+# ns_ip = "10.99.0.2"
+
+# The server's console in a terminal window, opened with the server.
+# server_window = true
+# server_window_terminal = "ghostty"   # default: the first found of xterm, ghostty, alacritty, kitty, foot ..
+# server_window_font = "monospace"     # xterm only, with server_window_font_size = 11
+
+# The mod under test: where its working copy is. What the rig needs to know
+# about the mod is in <repo>/dst-debugger.toml, the mod's own manifest (README,
+# "Setting it up"); a key of the manifest given here as well wins.
+[mods.mymod]
+repo = "../MyMod"
+# deploy = "{steam_library}/steamapps/common/Don't Starve Together/mods/MyMod"
+
+# A second one: `dst-debugger hot --mod other`; default_mod = "mymod" says
+# which one a command means when --mod is not given.
+# [mods.other]
+# repo = "~/code/OtherMod"
+
+# A server mod the rig cannot simply copy from the Steam library's Workshop
+# folder: where its files are, and (server_only) that its code runs on the
+# server only although its modinfo asks every client to have it.
+# [server_mod_install."workshop-1234567890"]
+# source = "~/dst-servermods/workshop-1234567890"
+# server_only = true
+
+# A caption for a stream (`python3 -m dbg.obs_overlay`): the text source OBS
+# shows the run's progress in.
+# [obs]
+# source = "dst-debugger status"       # the name of the text source
+# config = "~/.config/obs-studio/plugin_config/obs-websocket/config.json"
+# font = "Noto Sans CJK SC"
+# position = [16, 160]
