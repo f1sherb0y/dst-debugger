@@ -1,3 +1,19 @@
-run/
-__pycache__/
+# this machine's settings (copy debugger.example.toml)
 debugger.toml
+
+# what the rig writes while it runs: timeline, reports, screenshots, state, logs
+run/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# editors and the OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# backups of the repository itself
+*.bundle
