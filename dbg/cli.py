@@ -441,6 +441,8 @@ def cmd_down(args) -> int:
         dbg.forget("client")
         say("client: killed")
     say("server:", rig.server_stop(dbg, save=not args.nosave))
+    if rig.server_window_pid():     # the console window is the rig's: it goes when the rig does
+        say("server window:", rig.server_window_hide())
     rig.net_down()
     rig.daemon_stop()
     if rig.tmux_has():
