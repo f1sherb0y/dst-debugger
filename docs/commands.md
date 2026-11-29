@@ -1,87 +1,90 @@
-# 命令
+# 命令速查
 
 [English](en/commands.md)
 
-`dst-debugger <command> --help` 会显示全部选项。`dstd` 是同一个程序。
+运行 `dstd <command> --help` 查看完整选项（`dstd` 与 `dst-debugger` 等价）。
 
 ## 生命周期
 
-| 命令 | 作用 |
+| 命令 | 说明 |
 |---|---|
-| `up [profile] [--clients N] [--character X] [--no-client]` | 启动守护进程、模拟链路、服务器和游戏；加入并生成角色 |
-| `down [--nosave] [--quit-client]` | 存档、停止服务器、移除命名空间、停止守护进程 |
-| `status`（`st`） | 什么在运行、处于什么状态、各时钟的已知精度 |
-| `server start\|stop\|restart\|kill\|log\|send <line>` | 专用服务器；`send` 输入一行控制台命令 |
-| `server show\|hide` | 在终端窗口中显示或隐藏服务器控制台 |
-| `server mods [on\|off <workshop-id> [option=value ..]]` | 服务器上的其他模组（之后需重启服务器） |
-| `client start\|stop\|restart\|kill\|log [-c N]` | 单个游戏客户端 |
-| `clients N` | 运行 N 个游戏客户端（1 到 9） |
-| `layout [monitor]` | 把游戏窗口等大小并排摆放 |
-| `connect`, `disconnect` | 加入测试台的服务器，或回到主菜单 |
-| `daemon restart\|stop` | 后台守护进程（修改 `dbg/*.py` 之后使用） |
-| `install`, `uninstall` | 在 `customcommands.lua` 中写入或移除引导代码 |
+| `up [profile] [--clients N] [--character X] [--no-client]` | 启动守护进程、网络链路、服务器与客户端，并进服选角 |
+| `down [--nosave] [--quit-client]` | 存档并关闭服务器、清理命名空间、停止守护进程 |
+| `status`（`st`） | 查看各端运行状态与时钟同步精度 |
+| `server start\|stop\|restart\|kill\|log\|send <line>` | 控制专用服务器；`send` 发送控制台命令 |
+| `server show\|hide` | 打开或关闭服务器日志终端窗口 |
+| `server mods [on\|off <workshop-id> [option=value ..]]` | 管理服务器上的其他模组（需重启服务器生效） |
+| `client start\|stop\|restart\|kill\|log [-c N]` | 控制指定客户端 |
+| `clients N` | 调整运行中的客户端数量（1–9） |
+| `layout [monitor]` | 将游戏窗口等大并排摆放 |
+| `connect`, `disconnect` | 连入测试服或退回主菜单 |
+| `daemon restart\|stop` | 管理后台守护进程（修改 `dbg/*.py` 后需重启） |
+| `install`, `uninstall` | 写入或移除 `customcommands.lua` 中的引导代码 |
 
-## 游戏内的 Lua
+## Lua 调试
 
-| 命令 | 作用 |
+| 命令 | 说明 |
 |---|---|
-| `c '<lua>'`, `c2` .. `c9` | 在客户端中运行 Lua |
-| `s '<lua>'` | 在服务器中运行 Lua |
-| `m '<lua>'` | 在客户端上，于被测模组的环境中运行 Lua |
-| `wait <role> '<expr>'` | 阻塞，直到表达式为真（游戏内每个 tick 检查一次） |
+| `c '<lua>'`, `c2` .. `c9` | 在指定客户端执行 Lua |
+| `s '<lua>'` | 在服务器执行 Lua |
+| `m '<lua>'` | 在客户端的被测模组环境中执行 Lua |
+| `wait <role> '<expr>'` | 阻塞等待表达式为真（游戏内每 tick 检查一次） |
 
-`-f file` 从文件读取代码。表达式的值会被打印；游戏内，测试台的助手函数在全局变量 `dbg` 中（`dbg.near`、`dbg.give`、`dbg.state` ..：见 `lua/prelude_*.lua`）。
+支持 `-f <file>` 从文件读入代码，并打印表达式返回值。游戏内助手挂载在全局表 `dbg` 上（如 `dbg.near`、`dbg.give`、`dbg.state`，详见 `lua/prelude_*.lua`）。
 
-## 被测模组
+## 模组同步与重载
 
-| 修改了 | 命令 | 耗时 |
+| 改动范围 | 命令 | 耗时 |
 |---|---|---|
-| 清单中列为 `hot` 的路径 | `hot` | 约 0.6 秒 |
-| 模组的其他任何内容 | `reload`（重载世界；回滚到上一次存档，`--save` 先存档） | 约 13 秒 |
-| 同上，但不动服务器 | `rejoin`（客户端退出再回来） | 约 25 秒 |
+| 清单中 `hot` 路径下的文件 | `hot` | ~0.6 s |
+| 模组的其他文件 | `reload`（回档重载世界；加 `--save` 先存档） | ~13 s |
+| 同上，但不重启世界 | `rejoin`（客户端重连） | ~25 s |
 | `lua/prelude_*.lua`, `lua/trace.lua` | `prelude` | 即时 |
 | `lua/kernel.lua` | `kernel` | 即时 |
-| `dbg/*.py` | `daemon restart` | 2 秒 |
+| `dbg/*.py` | `daemon restart` | ~2 s |
 
-`watch` 在每次保存时运行 `hot`（`--auto`：文件需要时执行重载世界）。`sync` 只做校验和复制。`save` 保存世界。`debug on|off` 切换模组自己的调试输出（`dev_init` / `dev_reset`）。
+- `watch`：监听文件保存并自动 `hot`（加 `--auto` 在需要时自动 `reload`）。
+- `sync`：仅校验并同步文件，不触发重载。
+- `save`：保存世界。
+- `debug on|off`：开关模组调试模式（执行 `dev_init` / `dev_reset`）。
 
-`hot` 会先做校验：对改动的文件运行 `luac -p`，并在游戏提供的近乎空白的环境中运行 `modinfo.lua`。加载失败的模块不会影响正在运行的模组。
+`hot` 会先对改动文件做 `luac -p` 语法检查，并在受限环境中校验 `modinfo.lua`；加载失败不会破坏当前运行中的模组。
 
-热重载不等于游戏启动：它是在一个已经完成加载的玩家里重建模组。要把某个结果当作测量值之前，请先在 `reload` 之后运行一次。
+> 热重载是在已加载的玩家实例上重建状态，与冷启动不同；做正式验证前，建议 `reload` 后再测一次。
 
-## 观察
+## 日志与观察
 
-| 命令 | 作用 |
+| 命令 | 说明 |
 |---|---|
-| `shot [-c N]` | 游戏窗口截图（窗口被遮挡时也可用）；打印文件路径 |
-| `ui` | 屏幕栈和可见文本 |
-| `logs [-n N] [-m MARK] [-g RE] [-x RE] [-r role] [-f]` | 各端合并后的时间线 |
-| `mark NAME` | 在时间线中打一个命名标记 |
+| `shot [-c N]` | 截取游戏窗口（被遮挡时仍可截）并输出图片路径 |
+| `ui` | 打印当前屏幕栈与可见文本 |
+| `logs [-n N] [-m MARK] [-g RE] [-x RE] [-r role] [-f]` | 查看多端合并时间线 |
+| `mark NAME` | 在时间线中插入命名标记 |
 
-## 网络
+## 网络控制
 
-| 命令 | 作用 |
+| 命令 | 说明 |
 |---|---|
-| `net` | 每个客户端的网络档位、地址和实测 ping |
-| `net <profile>` | 对所有客户端生效：`off`、`good`、`medium`、`poor`、`awful` |
-| `net <delay> [jitter] [loss]` | 对所有客户端生效：毫秒、毫秒、% |
+| `net` | 查看各客户端档位、地址与实测 ping |
+| `net <profile>` | 统一设置档位：`off`、`good`、`medium`、`poor`、`awful` |
+| `net <delay> [jitter] [loss]` | 统一设置自定义参数（延迟 ms、抖动 ms、丢包 %） |
 | `net c2 poor`, `net c good c2 awful` | 按客户端分别设置 |
-| `predict on\|off` | 游戏的延迟补偿，仅对本次会话有效 |
+| `predict on\|off` | 切换本次会话的延迟补偿（不修改游戏存档设置） |
 
-## 场景
+## 场景运行
 
-| 命令 | 作用 |
+| 命令 / 选项 | 说明 |
 |---|---|
-| `run --list` | 列出每个场景及其描述的第一行 |
-| `run <name ..>\|all` | 运行场景 |
-| `--predict on,off` | 每种延迟补偿模式各运行一次 |
-| `--net good,poor` | 每种链路各运行一次；`good:poor` 给每个客户端各自的档位 |
-| `--mods workshop-<id>,..\|none` | 为未指定服务器模组的场景使用的服务器模组 |
-| `--repeat N` | 每个运行重复 N 次 |
+| `run --list` | 列出所有场景及其首行说明 |
+| `run <name ..>\|all` | 运行指定或全部场景 |
+| `--predict on,off` | 按延迟补偿开/关各跑一遍 |
+| `--net good,poor` | 按网络档位各跑一遍；`good:poor` 为各客户端分别指定 |
+| `--mods workshop-<id>,..\|none` | 为未显式指定服务器模组的场景注入模组 |
+| `--repeat N` | 每项重复 N 次 |
 | `--keep` | 通过的运行也保留报告 |
-| `--log FILE` | 全部输出写入文件，结果行同时输出到终端 |
-| `--skip-passed LOG,..` | 跳过这些日志中已通过的项（接着做被中断的矩阵） |
-| `--dry` | 显示计划和预计耗时；不运行任何内容 |
-| `--profile` | 每次运行的时间花在哪里 |
-| `-v` | 实时显示每一步 |
-| `timings [word ..]` | 之前每次运行的耗时（时间估计的来源） |
+| `--log FILE` | 完整输出写入文件，结果摘要同时打印到终端 |
+| `--skip-passed LOG,..` | 跳过给定日志中已通过的项（用于断点续跑） |
+| `--dry` | 仅打印执行计划与预计耗时 |
+| `--profile` | 统计各阶段耗时 |
+| `-v` | 实时输出每一步 |
+| `timings [word ..]` | 查看历史运行耗时（用于估算总时间） |

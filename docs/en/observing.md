@@ -1,18 +1,15 @@
-# Seeing what happens
+# Observing
 
 [中文](../observing.md)
 
-## Look at the game
+## Screen & UI
 
-- `dst-debugger shot` takes a picture of the game window. Look at it: state
-  and logs can say "in the world" while the screen shows a dialog.
-- `dst-debugger ui` prints the screen stack and the visible text.
+- `dstd shot [-c N]`: Capture the game window. State and logs can report "in the world" while a dialog is blocking the screen—check screenshots when diagnosing issues.
+- `dstd ui`: Print the screen stack and visible text.
 
-## The timeline
+## Merged timeline
 
-`dst-debugger logs` is one merged, millisecond-stamped log of every side
-(`C` client, `C2` .., `S` server, `=` the rig), also written to
-`run/timeline.log`.
+`dstd logs` merges all sides into a single millisecond-stamped log (also written to `run/timeline.log`), prefixed by source: `C`/`C2`.. (clients), `S` (server), `=` (the rig).
 
 ```
 03:48:37.607 C [t] DoAction CHOP evergreen#103486 w/axe#103470 -> ok sg=idle
@@ -23,67 +20,47 @@
 03:48:38.527 S [t] perform CHOP evergreen#118402 w/axe#118400 -> OK
 ```
 
-It holds everything either side prints, and the tracer's `[t]` lines
-(`lua/trace.lua`):
+Along with normal game `print` output, the tracer (`lua/trace.lua`) emits `[t]` events:
 
-| Line | Meaning |
+| Event | Meaning |
 |---|---|
-| `rpc>` / `rpc<` | an RPC the client sends / the server receives (walking RPCs only with `dbg.trace.walk = true`) |
-| `DoAction .. -> ok \| DROPPED busy sg=.. \| DROPPED duplicate` | what `PlayerController:DoAction` decided, on both sides |
-| `click L CHOP -> NO MATCH (server resolved lmb=..)` | the server discarded a click: its own action for that click was another |
-| `push` / `perform .. -> OK \| FAIL reason` / `clear` | the life of a buffered action, silent cancels included |
-| `sg a -> b [tags]` | a state graph transition of the player |
-| `flag ok\|failed` (server), `flag seen ..` (client) | an action result, and when the client saw it |
+| `rpc>` / `rpc<` | RPC sent by client / received by server (walking RPCs require `dbg.trace.walk = true`) |
+| `DoAction .. -> ok \| DROPPED busy sg=.. \| DROPPED duplicate` | `PlayerController:DoAction` decision on either side |
+| `click L CHOP -> NO MATCH (server resolved lmb=..)` | Server discarded a click because it resolved a different action |
+| `push` / `perform .. -> OK \| FAIL reason` / `clear` | Buffered action lifecycle, including silent cancels |
+| `sg a -> b [tags]` | Player StateGraph transition |
+| `flag ok\|failed` (server), `flag seen ..` (client) | Action result and when the client observed it |
 
-With several clients the server's lines say whose they are (`S [t] <C2> ..`).
+With multiple clients, server lines tag the target client (`S [t] <C2> ..`).
 
-Stamps come from each side's own clock, mapped to one wall clock by the
-daemon; `status` shows how well (`clock=±5ms`). The client's clock has 1 ms
-steps, the Linux server's 17 ms (frames within a tick).
+Timestamps come from each side's clock mapped to wall time by the daemon; `dstd status` reports accuracy (`clock=±5ms`). Client resolution is 1 ms; Linux server resolution is 17 ms.
 
-## The server's console
+## Server console
 
-The server runs in the rig's tmux session (`tmux attach -t dst-debugger`,
-window `server`). `dst-debugger server show` opens a terminal window that
-follows its log, with scrollback and errors in red; `server_window = true` in
-`debugger.toml` opens it with the server. Nothing typed there reaches the
-server (`server send <line>` does). An xterm is placed below the game windows,
-never over one. The window stays through server restarts; `down` closes it.
+The server runs in tmux (`tmux attach -t dst-debugger`, window `server`).
 
-## Errors do not end the session
+- `dstd server show` opens a terminal tailing the server log (with scrollback and red errors; set `server_window = true` to open automatically).
+- Typing in that window does not reach the server; use `dstd server send <line>` instead.
+- The terminal is placed below game windows so it never covers them; it persists across server restarts and closes on `down`.
 
-While the rig is connected, a Lua error does not raise the game's error
-screen: the error is recorded, printed to the timeline
-(`[dst-debugger] CRASH #n (recovering): ..`), shown over the player's head and
-counted in `status`, and the game carries on. A scenario in which it happens
-fails. Fix the file and `hot` it in.
+## Lua error recovery
 
-- An error in a scheduled task: the task is skipped and logged, the tick
-  finishes.
-- An error on every update: logged a few times a second; the game stays
-  controllable.
+While the daemon is connected, Lua errors do not trigger the crash screen:
 
-`dbg.autorecover = false` brings the stock error screen back. If one gets
-through (`status` says `CRASHED`), `client restart` rejoins in about 40 s.
-With the daemon down none of this is active.
+1. Logged to the timeline (`[dst-debugger] CRASH #n (recovering): ..`);
+2. Displayed above the player's head and counted in `dstd status`;
+3. The game keeps running (though any active scenario fails).
 
-## Keep the game windows visible
+Behavior:
+- **Scheduled task errors**: Task is skipped and logged; the tick finishes normally.
+- **Per-frame update errors**: Rate-limited to a few logs per second; the game stays controllable.
 
-On GNOME/Wayland a game window that is fully covered or minimised runs at
-about one frame a second. Everything the client does and sees is then seconds
-late, which looks exactly like a terrible network. Scenarios check the pace
-first and refuse to run; `shot` fails too. Put the windows where nothing
-covers them (`dst-debugger layout [monitor]`).
+Set `dbg.autorecover = false` to restore the vanilla crash screen. If an error slips through (`status` shows `CRASHED`), `dstd client restart` rejoins in ~40 s.
 
-## The rig must not slow the game
+## Visibility & performance constraints
 
-A server under 30 frames a second handles clicks late. Wait expressions run
-every frame inside the game, so keep them cheap: no `pairs(Ents)`, no
-`FindEntities` over hundreds of units.
-
-- Every wait expression is timed; one that averages over 0.5 ms a frame is
-  printed under the result (`SLOW WAIT ..`).
-- Every run measures the pace of all sides and writes it to `pace.txt` in the
-  report. Three seconds with the server under 30 frames/s, or a client under
-  20 ticks/s, void the run: it fails with `rig: ..`.
-- Nothing heavy should run on the machine during a run.
+- **Keep game windows visible**: On GNOME/Wayland, a fully occluded or minimized window drops to ~1 FPS, making client input and replication lag by seconds. Scenarios check pace before running and refuse if throttled; use `dstd layout [monitor]` to tile windows cleanly.
+- **Keep wait expressions cheap**: `wait` expressions run every frame inside the game—avoid `pairs(Ents)` or wide `FindEntities`.
+  - Waits averaging over 0.5 ms/frame print `SLOW WAIT ..`.
+  - Every run records pace to `pace.txt`. If the server stays under 30 FPS or a client under 20 ticks/s for 3 s, the run is voided with `rig: ..`.
+  - Avoid heavy background load on the machine during runs.

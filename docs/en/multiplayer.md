@@ -1,59 +1,44 @@
-# Several clients, other server mods
+# Multiplayer & Server Mods
 
 [中文](../multiplayer.md)
 
-## Several clients
+## Multi-client
 
-Up to nine real game clients against the one server:
-
-```sh
-dst-debugger clients 3            # two more start, join and pick a character
-dst-debugger up --clients 3       # the same, from nothing
-dst-debugger c2 'ThePlayer.prefab'
-dst-debugger shot -c 3
-dst-debugger logs -r c2
-dst-debugger net c2 poor
-dst-debugger layout [monitor]     # equal-sized windows side by side
-dst-debugger client stop -c 3     # `clients 1` stops all the extra ones
-```
-
-`hot`, `reload` and `debug` act on every client that runs the mod.
-
-In a scenario, `CLIENTS = 2` at the top brings that many clients into the
-world and `t.player(2)` is client 2 with its character (`.arena()`, `.give()`,
-`.spawn_row()`, `.client()`, `.mod()`, `.server()`, `.teleport_to()`). "The
-player" of the server's helpers is the first client's character.
-
-How it works:
-
-- The first client is the normal one, started through Steam. Every further
-  one is another process of the same game with its own settings folder.
-- A server refuses a second connection from the same user id. An extra client
-  therefore runs from a shadow copy of the game (`run/emu/c<n>/`) with the
-  Goldberg Steam Emulator and a Steam id of its own. **This sidesteps Steam's
-  one-session-per-licence rule and is outside Steam's terms: local offline
-  testing only.** It works only because the rig's server is an offline LAN
-  cluster; extra clients have no Klei account (no skins, nothing online).
-- Extra clients need a first client that runs under Proton.
-
-## Other mods on the server
-
-To test against another mod:
+Run up to 9 real game clients against a single dedicated server:
 
 ```sh
-dst-debugger server mods on workshop-1234567890
-dst-debugger server mods on workshop-1234567890 some_option=5
-dst-debugger server mods off workshop-1234567890
-dst-debugger server mods            # what is on
-dst-debugger server restart         # mods load at the server's start
+dstd clients 3            # Scale up to 3 clients, join, and pick characters
+dstd up --clients 3       # Start from scratch with 3 clients
+dstd c2 'ThePlayer.prefab'
+dstd shot -c 3
+dstd logs -r c2
+dstd net c2 poor
+dstd layout [monitor]     # Tile windows side by side
+dstd client stop -c 3     # `clients 1` stops all extra clients
 ```
 
-A Workshop mod is copied from the Steam library's Workshop folder: subscribe
-to it in Steam first. The rig writes the server's `modoverrides.lua` and gives
-every client that needs the mod a copy.
+`hot`, `reload`, and `debug` apply to every client running the mod.
 
-A mod that is not there, or whose code runs on the server only although its
-`modinfo.lua` asks every client to have it, is described in `debugger.toml`:
+In scenarios, set `CLIENTS = 2` at the top of the file to bring up that many clients. `t.player(2)` returns the handle for client 2 (`.arena()`, `.give()`, `.spawn_row()`, `.client()`, `.mod()`, `.server()`, `.teleport_to()`). Server-side helpers default to client 1's character.
+
+Details and constraints:
+- Client 1 launches normally through Steam; extra clients run as separate processes with isolated settings directories.
+- Because DST rejects duplicate user IDs, extra clients run from shadow copies (`run/emu/c<n>/`) using Goldberg Steam Emulator with distinct Steam IDs. **This bypasses Steam's one-session-per-licence rule and is for local offline LAN testing only.** Extra clients have no Klei account (no skins, no online services).
+- Extra clients require client 1 to run under Proton.
+
+## Other server mods
+
+```sh
+dstd server mods on workshop-1234567890
+dstd server mods on workshop-1234567890 some_option=5
+dstd server mods off workshop-1234567890
+dstd server mods            # Show enabled mods
+dstd server restart         # Mods load on server start
+```
+
+Workshop mods are copied from the Steam library's Workshop folder (subscribe in Steam first). The rig writes `modoverrides.lua` and distributes copies to clients that require them.
+
+For mods outside the Workshop folder, or mods whose code only runs server-side despite `all_clients_require_mod`, configure them in `debugger.toml`:
 
 ```toml
 [server_mod_install."workshop-1234567890"]
@@ -61,16 +46,14 @@ source = "~/dst-servermods/workshop-1234567890"
 server_only = true
 ```
 
-(`steamcmd +login anonymous +workshop_download_item 322330 <id> +quit` fetches
-a mod without subscribing.)
+You can download without subscribing via `steamcmd +login anonymous +workshop_download_item 322330 <id> +quit`.
 
 In scenarios:
 
-| | |
+| Setting | Description |
 |---|---|
-| `SERVER_MODS = {"workshop-<id>": {}}` in the file | the scenario runs with exactly these (options as in `modoverrides.lua`) |
-| `SERVER_MODS_NOT = ("workshop-<id>",)` | it runs with what the others run with, less these |
-| `run --mods workshop-<id>,..` or `--mods none` | for the scenarios that name none |
+| `SERVER_MODS = {"workshop-<id>": {}}` | Run this scenario with exactly these mods (options match `modoverrides.lua`) |
+| `SERVER_MODS_NOT = ("workshop-<id>",)` | Inherit global mods minus the excluded ones |
+| `dstd run --mods workshop-<id>,..\|none` | Default server mods for scenarios that specify none |
 
-The runner restarts the server when a scenario's turn comes and other mods
-are running, and runs scenarios that ask for the same together.
+The runner groups scenarios by required server mods and restarts the server only when the set changes.

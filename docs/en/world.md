@@ -1,36 +1,24 @@
-# What the rig does to the world
+# World Changes
 
 [中文](../world.md)
 
-Mods are developed against real gameplay, so the rig leaves the rules of the
-game alone: night falls, players get hungry, freeze and die. A scenario only
-sets state. The exceptions exist so that a character standing in one place
-for minutes is not killed in the middle of a measurement. Each one is logged.
+The rig preserves vanilla gameplay rules (night, hunger, freezing, death all apply); scenarios only set initial state. The six overrides below are the only exceptions, preventing idle characters or long runs from being disrupted. Every action is logged.
 
-| What | Why |
-|---|---|
-| **Keeper**: a dead player is revived after a few seconds | a world left alone must not reach "everyone is dead" and reset. `dbg.keep = false` turns it off |
-| **Guard**: hostile creatures and whatever targets a player within 45 units are removed, and old skeletons | a hound wave still comes; it is taken away when it arrives. A failed run during which the guard removed something says so (`world: the guard removed ..`) |
-| **Bird gifts**: flint, twigs or cut grass a bird drops near newly joined players are removed where they fall | the rig's characters are always newcomers, and such a piece is one too many in what a scenario counts. Seeds stay |
-| **Reset** (`t.arena()`): pack, hunger, health, sanity, and a build that was paid for and never placed | the next scenario starts clean |
-| **Season and weather**: every arena puts the calendar back to autumn and stops rain | a long session races through the year; a character freezes in winter, a fire burns fast in the rain |
-| **Spare characters**: clients a scenario does not use are moved 50 to 90 units from home | a second character nearby keeps birds off the ground |
+| Override | Behavior | Reason |
+|---|---|---|
+| **Keeper (auto-revive)** | Revives dead players after a few seconds | Prevents full-wipe world resets (`dbg.keep = false` disables) |
+| **Guard (hostile cleanup)** | Removes hostiles, player-targeting entities within 45 units, and old skeletons | Hound waves still trigger but are cleared on arrival; failed runs note `world: the guard removed ..` |
+| **Bird gifts** | Removes flint, twigs, and cut grass dropped by birds near newcomers (keeps seeds) | Rig characters always count as newcomers; extra drops skew item counts |
+| **Arena reset (`t.arena()`)** | Resets inventory, vitals, and buffered unplaced structures | Ensures a clean baseline for each scenario |
+| **Season & weather** | Resets calendar to autumn and stops rain on every `t.arena()` | Long sessions cycle seasons, causing freezing or fast-burning fires |
+| **Idle characters** | Moves unused clients 50–90 units from home | A second nearby player keeps birds from landing |
 
-Also logged, never changed:
+Logged only, never altered:
+- Health loss and cause: `[dst-debugger] hurt: wilson lost 9.33 health to ..`
+- Darkness spells: server-side `dbg.darkness(reset)` (count, longest, total)
 
-- What costs the character health, with its cause
-  (`[dst-debugger] hurt: wilson lost 9.33 health to ..`).
-- Spells of darkness, by the game's own events: `dbg.darkness(reset)` on the
-  server (how many, the longest, the sum).
-
-Things to know when writing a scenario:
-
-- **Home.** `t.arena()` always sets up at the same place: the nearest spot to
-  the spawn portal with only land for 32 units around (`dbg.home()`).
-- **A far teleport** makes the server send the client a whole new
-  neighbourhood. Use `t.travel(x, z)`: the trip is made on the good link and
-  the scenario's link comes back when the client has caught up.
-- **A server mod every client must have** reaches a running extra client only
-  at its next start; the run restarts one that does not come back.
-- **Account data.** A scenario must not write what the game keeps per account
-  (plant registry, cookbook).
+Scenario notes:
+- **Home**: `t.arena()` always uses the nearest spot to the spawn portal with pure land in a 32-unit radius (`dbg.home()`).
+- **Far teleports**: Use `t.travel(x, z)` so new-area replication happens on the `good` link.
+- **All-client server mods**: Take effect on running extra clients on next launch; the runner restarts any client that fails to rejoin.
+- **Account data**: Scenarios must not mutate per-account data (plant registry, cookbook).

@@ -2,93 +2,89 @@
 
 [中文](../commands.md)
 
-`dst-debugger <command> --help` shows every option. `dstd` is the same program.
+Run `dstd <command> --help` for full options (`dstd` is shorthand for `dst-debugger`).
 
-## Life cycle
+## Lifecycle
 
-| Command | What it does |
+| Command | Description |
 |---|---|
-| `up [profile] [--clients N] [--character X] [--no-client]` | start the daemon, the shaped link, the server and the game; join and spawn |
-| `down [--nosave] [--quit-client]` | save, stop the server, remove the namespace, stop the daemon |
-| `status` (`st`) | what runs, in which state, how well each clock is known |
-| `server start\|stop\|restart\|kill\|log\|send <line>` | the dedicated server; `send` types a console line |
-| `server show\|hide` | the server's console in a terminal window |
-| `server mods [on\|off <workshop-id> [option=value ..]]` | other mods on the server (restart the server afterwards) |
-| `client start\|stop\|restart\|kill\|log [-c N]` | one game client |
-| `clients N` | run N game clients (1 to 9) |
-| `layout [monitor]` | equal-sized game windows side by side |
-| `connect`, `disconnect` | join the rig's server, or go back to the main menu |
-| `daemon restart\|stop` | the background daemon (after a change in `dbg/*.py`) |
-| `install`, `uninstall` | write or remove the bootstrap in `customcommands.lua` |
+| `up [profile] [--clients N] [--character X] [--no-client]` | Start daemon, network namespace, server, and client(s); join and spawn |
+| `down [--nosave] [--quit-client]` | Save, stop server, remove namespace, stop daemon |
+| `status` (`st`) | Show running processes, state, and clock sync accuracy |
+| `server start\|stop\|restart\|kill\|log\|send <line>` | Control the dedicated server; `send` runs a console command |
+| `server show\|hide` | Open or close the server log terminal window |
+| `server mods [on\|off <workshop-id> [option=value ..]]` | Manage other server mods (requires server restart) |
+| `client start\|stop\|restart\|kill\|log [-c N]` | Control a specific client |
+| `clients N` | Scale running clients (1–9) |
+| `layout [monitor]` | Tile game windows side by side at equal size |
+| `connect`, `disconnect` | Join the rig's server or return to the main menu |
+| `daemon restart\|stop` | Control the background daemon (required after editing `dbg/*.py`) |
+| `install`, `uninstall` | Write or remove the bootstrap in `customcommands.lua` |
 
-## Lua in the game
+## Lua debugging
 
-| Command | What it does |
+| Command | Description |
 |---|---|
-| `c '<lua>'`, `c2` .. `c9` | Lua in a client |
-| `s '<lua>'` | Lua in the server |
-| `m '<lua>'` | Lua inside the environment of the mod under test, on the client |
-| `wait <role> '<expr>'` | block until the expression is truthy (checked every tick in the game) |
+| `c '<lua>'`, `c2` .. `c9` | Run Lua in a client |
+| `s '<lua>'` | Run Lua on the server |
+| `m '<lua>'` | Run Lua in the mod's environment on the client |
+| `wait <role> '<expr>'` | Block until expression is truthy (checked every game tick) |
 
-`-f file` reads the code from a file. An expression's value is printed; in
-the game the rig's helpers are in the global `dbg` (`dbg.near`, `dbg.give`,
-`dbg.state` ..: `lua/prelude_*.lua`).
+Use `-f <file>` to read code from a file; expression return values are printed. In-game helpers live under the global `dbg` table (`dbg.near`, `dbg.give`, `dbg.state`, etc.; see `lua/prelude_*.lua`).
 
-## The mod under test
+## Mod sync & reload
 
-| After a change in | Command | Time |
+| Changed | Command | Time |
 |---|---|---|
-| a path the manifest lists as `hot` | `hot` | ~0.6 s |
-| anything else of the mod | `reload` (world reload; rolls back to the last save, `--save` saves first) | ~13 s |
-| the same, without touching the server | `rejoin` (the client leaves and comes back) | ~25 s |
+| Files under manifest `hot` paths | `hot` | ~0.6 s |
+| Other mod files | `reload` (reloads world from last save; `--save` saves first) | ~13 s |
+| Same, without touching the server | `rejoin` (client disconnects and rejoins) | ~25 s |
 | `lua/prelude_*.lua`, `lua/trace.lua` | `prelude` | instant |
 | `lua/kernel.lua` | `kernel` | instant |
-| `dbg/*.py` | `daemon restart` | 2 s |
+| `dbg/*.py` | `daemon restart` | ~2 s |
 
-`watch` runs `hot` on every save (`--auto`: a world reload when a file needs
-one). `sync` only validates and copies. `save` saves the world. `debug on|off`
-switches the mod's own debug output (`dev_init` / `dev_reset`).
+- `watch`: Run `hot` on every file save (`--auto` triggers `reload` when required).
+- `sync`: Validate and copy files only.
+- `save`: Save the world.
+- `debug on|off`: Toggle mod debug mode (`dev_init` / `dev_reset`).
 
-`hot` validates first: `luac -p` on what changed, and `modinfo.lua` is run in
-the nearly empty environment the game gives it. A module that fails to load
-leaves the running mod in place.
+`hot` validates changed files with `luac -p` and checks `modinfo.lua` in a restricted environment first; a broken module leaves the running mod intact.
 
-A hot reload is not a game start: it rebuilds the mod inside a finished
-player. Before calling something measured, run it once after `reload`.
+> Hot reload rebuilds state on an already-loaded player, which differs from a cold start. Verify once after `reload` before treating a result as final.
 
-## Looking
+## Observing
 
-| Command | What it does |
+| Command | Description |
 |---|---|
-| `shot [-c N]` | a picture of the game window (works while it is covered); prints the path |
-| `ui` | the screen stack and the visible text |
-| `logs [-n N] [-m MARK] [-g RE] [-x RE] [-r role] [-f]` | the merged timeline of all sides |
-| `mark NAME` | a named marker in the timeline |
+| `shot [-c N]` | Capture the game window (works even if covered); prints file path |
+| `ui` | Print the screen stack and visible text |
+| `logs [-n N] [-m MARK] [-g RE] [-x RE] [-r role] [-f]` | View the merged timeline |
+| `mark NAME` | Insert a named marker in the timeline |
 
 ## Network
 
-| Command | What it does |
+| Command | Description |
 |---|---|
-| `net` | each client's profile, address and measured ping |
-| `net <profile>` | everyone: `off`, `good`, `medium`, `poor`, `awful` |
-| `net <delay> [jitter] [loss]` | everyone: ms, ms, % |
-| `net c2 poor`, `net c good c2 awful` | per client |
-| `predict on\|off` | the game's Lag Compensation, this session only |
+| `net` | Show each client's profile, address, and measured ping |
+| `net <profile>` | Set profile for all clients: `off`, `good`, `medium`, `poor`, `awful` |
+| `net <delay> [jitter] [loss]` | Custom values for all clients (ms, ms, %) |
+| `net c2 poor`, `net c good c2 awful` | Set profiles per client |
+| `predict on\|off` | Toggle Lag Compensation for this session (does not alter saved settings) |
 
 ## Scenarios
 
-| Command | What it does |
+| Command / Option | Description |
 |---|---|
-| `run --list` | every scenario with the first line of its description |
-| `run <name ..>\|all` | run scenarios |
-| `--predict on,off` | once per Lag Compensation mode |
-| `--net good,poor` | once per link; `good:poor` gives each client its own |
-| `--mods workshop-<id>,..\|none` | server mods for the scenarios that name none |
-| `--repeat N` | each run N times |
-| `--keep` | keep the report of passing runs too |
-| `--log FILE` | everything into the file, result lines to the terminal too |
-| `--skip-passed LOG,..` | skip what passed in those logs (take up a stopped matrix) |
-| `--dry` | the plan and its expected time; runs nothing |
-| `--profile` | where each run's time went |
-| `-v` | every step as it happens |
-| `timings [word ..]` | what each run took before (the source of time estimates) |
+| `run --list` | List all scenarios with their first-line summary |
+| `run <name ..>\|all` | Run selected or all scenarios |
+| `--predict on,off` | Run once per Lag Compensation mode |
+| `--net good,poor` | Run once per profile; `good:poor` sets per-client profiles |
+| `--mods workshop-<id>,..\|none` | Inject server mods for scenarios that specify none |
+| `--repeat N` | Repeat each run N times |
+| `--keep` | Keep reports for passing runs too |
+| `--log FILE` | Write full output to file while printing summaries to terminal |
+| `--skip-passed LOG,..` | Skip runs that passed in previous logs (resume a matrix) |
+| `--dry` | Print plan and time estimate without running |
+| `--profile` | Show time breakdown per run |
+| `-v` | Stream each step live |
+| `timings [word ..]` | Show recorded run durations (used for estimates) |

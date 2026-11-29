@@ -4,96 +4,84 @@
 
 ## Requirements
 
-- Linux with Wayland or X11 (the game windows are X windows under XWayland).
-- Don't Starve Together and its Dedicated Server, installed through Steam.
-  The client may run under Proton; the server is the native one.
-- Python 3.11 or newer. No Python packages (only `python3 -m dbg.obs_overlay`
-  needs `websockets`).
-- `tmux`, `ip` and `tc` (iproute2) with `sudo`, `luac` (Lua 5.1), `steam` on
-  the `PATH`.
-- For screenshots `xwd` and ImageMagick (`magick`); for window layout
-  `wmctrl` and `xrandr`; `xterm` for the server console window (optional).
+- **OS**: Linux (Wayland or X11; game windows run as X windows under XWayland).
+- **Game**: Steam installation of Don't Starve Together and its Dedicated Server (client may run under Proton; server is native).
+- **Python**: 3.11+, stdlib only (only `python3 -m dbg.obs_overlay` requires `websockets`).
+- **System tools**: `tmux`, `ip`/`tc` (iproute2, with `sudo`), `luac` (Lua 5.1), and `steam` on `PATH`.
+- **Optional**: `xwd` + ImageMagick (`magick`) for screenshots; `wmctrl` + `xrandr` for window layout; `xterm` for the server log window.
 
-## First start
+## First launch
 
 ```sh
 git clone <this repository> && cd dst-debugger
-cp debugger.example.toml debugger.toml     # then edit: see below
-./dst-debugger up
+cp debugger.example.toml debugger.toml   # edit for your machine
+./dstd up                                # ~80 s on first launch
 ```
 
-`up` needs no clicks. It writes its bootstrap into the game's
-`customcommands.lua` (`dst-debugger install`; `uninstall` removes it), creates
-a test cluster (`DSTDebugger`), a network namespace for the shaped link, starts
-the server, launches the game through Steam, joins and picks a character.
-From nothing to "in the world" takes about 80 s.
+`dstd up` injects the bootstrap into `customcommands.lua` (removable via `dstd uninstall`), creates the `DSTDebugger` test cluster and network namespace, starts the server and client, joins the world, and picks a character.
 
-`dstd` is a short alias of `dst-debugger`.
+`dstd` is shorthand for `dst-debugger`.
 
-## `debugger.toml`: this machine
+## `debugger.toml` (machine config)
 
-Not in git. Every key of `DEFAULTS` in `dbg/config.py` can be set; a path may
-start with `~` or be relative to the rig's folder.
+Not tracked in git. Any key from `DEFAULTS` in `dbg/config.py` can be set; paths may start with `~` or be relative to the repo root.
 
-| Key | Meaning | Default |
+| Key | Description | Default |
 |---|---|---|
-| `steam_library` | the Steam library that holds the game | found from Steam's own list of libraries; `STEAM_LIBRARY` in the environment overrides |
-| `admins` | Klei user ids (`KU_...`) that are admins on the rig's server | none |
-| `character` | the character the rig picks | `wilson` |
-| `default_profile` | the network profile of a fresh start | `good` |
-| `host_ip`, `ns_ip` | the rig's own subnet | `10.99.0.1`, `10.99.0.2` |
-| `server_window` | open the server's console in a terminal window | `false` |
-| `[mods.<name>] repo` | the working copy of a mod under test | none |
-| `default_mod` | which mod a command means without `--mod` | the only one |
-| `[server_mod_install."workshop-<id>"]` | `source` (a folder) and `server_only` for a server mod that is not in the Workshop folder | none |
-| `[obs]` | the OBS text source of the stream caption | see `dbg/config.py` |
+| `steam_library` | Steam library containing the game | Auto-detected from Steam's library list; `STEAM_LIBRARY` env var takes precedence |
+| `admins` | Klei user IDs (`KU_...`) granted server admin | none |
+| `character` | Character picked on join | `wilson` |
+| `default_profile` | Network profile on fresh start | `good` |
+| `host_ip`, `ns_ip` | Subnet for the network namespace | `10.99.0.1`, `10.99.0.2` |
+| `server_window` | Open the server log terminal automatically | `false` |
+| `[mods.<name>] repo` | Path to a mod repository under test | none |
+| `default_mod` | Default mod when `--mod` is omitted | The sole configured mod |
+| `[server_mod_install."workshop-<id>"]` | `source` folder and `server_only` flag for server mods outside Workshop | none |
+| `[obs]` | OBS text source for stream captions | see `dbg/config.py` |
 
-If the game is not found, `up` says so: set `steam_library`.
+- If the game cannot be found, `up` will ask you to set `steam_library`.
+- If a VPN routes `10.0.0.0/8` and blocks client connections, change `host_ip`/`ns_ip` and run:
+  `sudo ip netns del dstq && ./dstd daemon restart && ./dstd server restart && ./dstd up`.
 
-If a VPN routes 10.0.0.0/8, the client cannot reach the rig: set another
-subnet, then `sudo ip netns del dstq`, `dst-debugger daemon restart`,
-`dst-debugger server restart`, `dst-debugger up`.
+## `dst-debugger.toml` (mod manifest)
 
-## `dst-debugger.toml`: the mod
-
-At the root of the mod's repository, so it travels with the mod. `debugger.toml`
-only names the repository:
+Place at the root of the mod repository. `debugger.toml` only points to the repo:
 
 ```toml
 [mods.mymod]
 repo = "../MyMod"
 ```
 
+Example manifest:
+
 ```toml
 # MyMod/dst-debugger.toml
-modname = "workshop-1234567890"
-release = ["modinfo.lua", "modmain.lua", "scripts"]
-hot     = ["scripts/mymod/"]
-reload  = "return MyMod.Reload()"
-busy    = "return MyMod.working"
-stop    = "MyMod.Stop(reason)"
+modname   = "workshop-1234567890"
+release   = ["modinfo.lua", "modmain.lua", "scripts"]
+hot       = ["scripts/mymod/"]
+reload    = "return MyMod.Reload()"
+busy      = "return MyMod.working"
+stop      = "MyMod.Stop(reason)"
 scenarios = "test/rig/scenarios"
 helpers   = "test/rig/helpers.py"
 ```
 
-Paths are relative to the mod's repository. "Lua" runs inside the mod's own
-environment on a client (its globals and `GLOBAL` are visible).
+All paths are relative to the mod repository. Lua snippets run inside the mod's environment on the client (with access to mod globals and `GLOBAL`).
 
-| Key | Meaning |
+| Key | Description |
 |---|---|
-| `modname` | the folder the game loads the mod from (`workshop-<id>`, or a folder of `mods/`). Required |
-| `release` | files and folders that make up the shipped mod |
-| `dist` | where `sync` builds the release (default `dist/<repo name>`) |
-| `deploy` | where the game loads the mod from (default: the Workshop folder for `workshop-<id>`, else the game's `mods/<modname>`); `{steam_library}` is filled in |
-| `hot` | paths a hot reload may pick up; anything else needs `reload` |
-| `reload` | Lua that rebuilds the mod after a hot reload; returns `true`, or `false` and an error |
-| `dev_init`, `dev_reset` | Lua run at every world entry (debug output on, say), and its undo |
-| `ready` | Lua that returns true once the mod can be used |
-| `busy` | Lua that returns true while the mod is at work |
-| `stop` | Lua that ends what the mod is doing; the local `reason` says why |
-| `net_changed` | Lua run when a run switches the network profile |
-| `scenarios` | folder of the mod's scenarios |
-| `helpers` | Python file with the mod's own scenario helpers |
+| `modname` | Folder name loaded by the game (`workshop-<id>` or a folder in `mods/`). **Required** |
+| `release` | Files and directories included in the release |
+| `dist` | Output directory for `sync` (default `dist/<repo name>`) |
+| `deploy` | Deploy target (Workshop folder for `workshop-<id>`, else `mods/<modname>`; supports `{steam_library}`) |
+| `hot` | Paths eligible for hot reload; other changes require `reload` |
+| `reload` | Lua snippet to rebuild mod state after hot reload; returns `true`, or `false, err` |
+| `dev_init`, `dev_reset` | Lua run on every world entry (e.g. enabling debug logs) and its undo |
+| `ready` | Lua returning `true` when the mod is ready |
+| `busy` | Lua returning `true` while the mod is active |
+| `stop` | Lua to abort current mod work; local `reason` holds the cause |
+| `net_changed` | Lua run when a scenario switches network profile |
+| `scenarios` | Directory containing the mod's scenarios |
+| `helpers` | Python file defining the mod's scenario helpers |
 
-A key given under `[mods.<name>]` in `debugger.toml` as well wins (for a
-`deploy` that differs on one machine).
+Keys specified under `[mods.<name>]` in `debugger.toml` override the manifest (useful for machine-specific `deploy` paths).

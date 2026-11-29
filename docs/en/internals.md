@@ -1,85 +1,69 @@
-# How it works
+# Internals
 
 [中文](../internals.md)
 
-```
- game client ──UDP──▶ relay in netns dstq, netem ──▶ dedicated server
- client2, client3 .. ─▶ (own address, own netem band) ─▶
-        │  customcommands.lua → lua/kernel.lua          │  same kernel
-        └──────── HTTP long poll, 127.0.0.1:18765 ──────┤
-                                          dst-debugger daemon (tmux: dst-debugger)
-                                                        ▲
-                                           dst-debugger CLI / scenarios
+## Architecture
+
+```mermaid
+flowchart LR
+    c1["Game Client 1"]
+    cn["Clients 2..9"]
+    relay["UDP Relay (netns dstq, per-client netem)"]
+    srv["Dedicated Server"]
+    daemon["dst-debugger daemon (tmux)"]
+    cli["CLI / Python Scenarios"]
+
+    c1 -- UDP --> relay
+    cn -- UDP --> relay
+    relay -- UDP --> srv
+
+    c1 -- "HTTP long poll (127.0.0.1:18765)" --> daemon
+    cn -- "HTTP long poll (127.0.0.1:18765)" --> daemon
+    srv -- "HTTP long poll (127.0.0.1:18765)" --> daemon
+    cli --> daemon
 ```
 
-- **No bridge mod.** The game runs `customcommands.lua` at every Lua start, on
-  the client and on the dedicated server. `install` writes a stub there that
-  carries `lua/kernel.lua`: a long-poll loop that evals what the daemon hands
-  it and ships prints, results and state back. With the daemon down the
-  kernel only retries a local connection every two seconds.
-- **Preludes.** `lua/prelude_common.lua`, `prelude_<role>.lua` and `trace.lua`
-  are pushed whenever a side says hello, so helpers and tracers change without
-  a restart.
-- **Desired state.** The daemon keeps the client where you want it: connects
-  from the main menu, picks the character, answers dialogs that stand in the
-  way, rejoins after a server restart.
-- **Mods describe themselves** in their own `dst-debugger.toml`
-  ([setup](setup.md)).
-- **One clock.** Every side stamps with its own clock; the daemon maps them
-  to one wall clock using the moment `os.time()` ticks over.
+- **No bridge mod**: Both client and dedicated server execute `customcommands.lua` on every Lua init. `dstd install` writes a stub that loads `lua/kernel.lua`—an HTTP long-poll loop executing Lua from the daemon and streaming back prints, return values, and state. When the daemon is offline, the kernel simply retries every 2 s.
+- **Pushed preludes**: `lua/prelude_common.lua`, `prelude_<role>.lua`, and `trace.lua` are pushed on every handshake, so helpers and tracers update without restarting the game.
+- **Desired-state loop**: The daemon keeps clients in the target state—joining from the main menu, picking a character, dismissing blocking dialogs, and rejoining after server restarts.
+- **Unified clock**: Each side timestamps with its own clock; the daemon aligns them to wall time using `os.time()` tick-overs.
 
-Security: the kernel executes Lua sent by whatever listens on
-`127.0.0.1:18765`. Fine on a development machine; run `dst-debugger uninstall`
-before using the game for anything else.
+> **Security**: The kernel executes any Lua sent from `127.0.0.1:18765`. Run `dstd uninstall` when not developing.
 
 ## Layout
 
 ```
-dst-debugger, dstd     entry point
-dbg/cli.py             commands                 dbg/daemon.py    queues, timeline, desired state
-dbg/rig.py             processes, namespace     dbg/mods.py      sync / hot / reload / watch
-dbg/scenario.py        scenario runner, T       dbg/api.py       Python client of the daemon
-dbg/config.py          settings, mod manifest   dbg/timings.py   run time estimates
-dbg/udp_relay.py       the relay                dbg/live_status.py, obs_overlay.py   progress caption
-lua/kernel.lua         in-game bridge           lua/prelude_*.lua, trace.lua   pushed helpers
-scenarios/             the rig's own scenarios  run/             timeline, reports, state (not in git)
+dst-debugger, dstd     CLI entry point
+dbg/cli.py             subcommands & args        dbg/daemon.py    queues, timeline, desired state
+dbg/rig.py             processes & netns         dbg/mods.py      sync / hot / reload / watch
+dbg/scenario.py        scenario runner, T/Player dbg/api.py       Python daemon client
+dbg/config.py          config & mod manifest     dbg/timings.py   duration tracking & estimates
+dbg/udp_relay.py       in-netns UDP relay        dbg/live_status.py, obs_overlay.py  progress & OBS
+lua/kernel.lua         in-game long-poll bridge  lua/prelude_*.lua, trace.lua  pushed helpers & tracer
+scenarios/             built-in self-tests       run/             timeline, reports, state (gitignored)
 ```
 
 ## Engine facts (build 763928)
 
-- `debug.traceback` is the engine's error reporter: calling it raises the
-  crash screen, even inside `xpcall`.
-- An uncaught error in a scheduled task aborts `Update` before the tick is
-  recorded as seen: the same tick, and the same error, runs again every frame.
-- An error inside `customcommands.lua` on a dedicated server makes world
-  generation fail with an empty message.
+- `debug.traceback` triggers the crash screen even inside `xpcall`.
+- An uncaught error in a scheduled task aborts `Update` before the tick is marked done, re-running the same tick and error every frame.
+- Errors in `customcommands.lua` on a dedicated server cause world generation to fail with an empty message.
 - `io.open` only accepts paths inside the game's data tree.
-- `TheSim:QueryServer` callbacks arrive on a ~200 ms pump: one eval costs
-  about 0.2 s. Waits run every frame inside the game and do not pay that.
-- `TheSim:GetRealTime()` has one-second resolution. `os.clock()` is wall time
-  on Windows builds (Proton too) and CPU time on Linux.
-- Alt+Tab away from the game leaves Alt held as far as the game knows: every
-  click resolves to "inspect" until the focused game sees Alt pressed and
-  released. The client prelude recognises this and makes the game ignore it
-  (`status`: `stuck=FORCE_INSPECT(ignored)`).
-- The engine calls `WallUpdate` through a cached reference: replacing the
-  global does nothing. `HandleUserCmdQueue` is looked up every frame.
-- An empty dedicated server stops ticking; `WallUpdate` keeps running.
-- `EntityScript:AddComponent` caches component classes in a file-local table;
-  a hot reload has to clear that entry.
-- A dedicated server handles one client tick's worth of RPCs per frame, and
-  discards what exceeds 20 queued per player (`Rate limiting RPCs from ..`).
-  `rpc<` in the timeline is the arrival, before that queue.
-- `Inventory:DestroyContents()` removes one item from each stack, not the
-  stack; `dbg.empty_inventory()` does it properly.
-- `-nosound` on the command line crashes the client while it loads prefabs.
-- The game reaches mods as `../mods`, does not list symlinked directories
-  there, and hides `workshop-*` folders Steam does not report as subscribed.
-- XWayland game windows can be moved with `wmctrl -i -r <id> -e 0,x,y,w,h`.
+- `TheSim:QueryServer` callbacks pump every ~200 ms (~0.2 s per eval); in-game `wait` expressions check every frame and avoid this cost.
+- `TheSim:GetRealTime()` has 1-second resolution; `os.clock()` is wall time on Windows/Proton and CPU time on native Linux.
+- Alt+Tab leaves Alt stuck as far as the game knows (all clicks become "inspect") until focused again and Alt is pressed/released. The client prelude detects and ignores this (`status`: `stuck=FORCE_INSPECT(ignored)`).
+- The engine caches its reference to `WallUpdate` (replacing the global does nothing); `HandleUserCmdQueue` is looked up every frame.
+- An empty dedicated server stops ticking, while `WallUpdate` keeps running.
+- `EntityScript:AddComponent` caches component classes in a file-local table; hot reload must clear that entry.
+- A dedicated server processes one client tick's RPCs per frame and drops queued RPCs beyond 20 per player (`Rate limiting RPCs from ..`). `rpc<` in the timeline is logged before queueing.
+- `Inventory:DestroyContents()` removes one item per stack rather than the full stack; use `dbg.empty_inventory()`.
+- Passing `-nosound` crashes the client during prefab loading.
+- The game loads mods via `../mods`, ignores symlinked directories, and hides `workshop-*` folders not reported as subscribed by Steam.
+- XWayland game windows can be moved/resized via `wmctrl -i -r <id> -e 0,x,y,w,h`.
 
-## Not done yet
+## Not yet supported
 
-- Host mode (a client hosting its own world).
-- Extra clients for a first client that does not run under Proton.
-- A different delay per direction of one link.
+- Host mode (client hosting its own world).
+- Extra clients when client 1 runs natively on Linux (non-Proton).
+- Asymmetric latency per direction on a single link.
 - Real mouse drags in scenarios.

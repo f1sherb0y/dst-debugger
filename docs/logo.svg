@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="dst-debugger logo">
+  <defs>
+    <linearGradient id="flame" x1="50%" y1="100%" x2="50%" y2="0%">
+      <stop offset="0%" stop-color="#ea580c"/>
+      <stop offset="60%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#fde047"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Minimal dark rounded-square badge -->
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="#181512" stroke="#302924" stroke-width="4"/>
+
+  <!-- Bold minimalist campfire flame -->
+  <path d="M 128,46
+           C 128,46 174,88 174,132
+           C 174,158 154,176 128,176
+           C 102,176 82,158 82,132
+           C 82,110 95,90 105,78
+           C 103,95 111,105 117,108
+           C 113,86 121,62 128,46 Z"
+        fill="url(#flame)"/>
+
+  <!-- Inner warm flame core -->
+  <path d="M 128,96
+           C 128,96 150,118 150,138
+           C 150,152 140,162 128,162
+           C 116,162 106,152 106,138
+           C 106,125 116,110 128,96 Z"
+        fill="#fef3c7"/>
+
+  <!-- Debugger breakpoint dot floating as a spark -->
+  <circle cx="176" cy="70" r="11" fill="#ef4444"/>
+
+  <!-- Terminal prompt ">_" acting as the campfire hearth/logs -->
+  <g fill="none" stroke="#f5e6c8" stroke-width="13" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 78,186 L 106,200 L 78,214"/>
+    <line x1="124" y1="214" x2="178" y2="214"/>
+  </g>
+</svg>
