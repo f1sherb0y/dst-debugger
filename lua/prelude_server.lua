@@ -343,7 +343,8 @@ end
 
 function dbg.home()
     if dbg.home_point == nil then
-        local portal = TheSim:FindFirstEntityWithTag("multiplayer_portal")
+        -- (the caves have no portal: the stairs up are where a character arrives)
+        local portal = TheSim:FindFirstEntityWithTag("multiplayer_portal") or TheSim:FindFirstEntityWithTag("migrator")
         local px, pz = 0, 0
         if portal ~= nil then px, _, pz = portal.Transform:GetWorldPosition() end
         for radius = 48, 600, 8 do
@@ -360,6 +361,44 @@ function dbg.home()
         error("no stretch of land big enough for an arena near the portal", 0)
     end
     return dbg.home_point.x, dbg.home_point.z
+end
+
+-- The rig's light over a place, on the server's side: what the server takes
+-- for lit (Charlie, sanity, plants). The caves are always dark, and an arena
+-- there is lit as a camp of lanterns would light it; a scenario about the
+-- dark takes it away (dbg.light()). The clients make their own (what they
+-- draw, and what a client mod asks of the light).
+function dbg.light(x, z, radius)
+    if dbg.light_entity ~= nil and dbg.light_entity:IsValid() then dbg.light_entity:Remove() end
+    dbg.light_entity = nil
+    if x == nil then return true end
+    dbg.light_entity = dbg.make_light(x, z, radius)
+    if dbg.light_at ~= x .. "," .. z then
+        dbg.light_at = x .. "," .. z
+        dbg.log(string.format("[dst-debugger] light: radius %d over (%.0f, %.0f)", radius or 30, x, z))
+    end
+    return true
+end
+
+-- Send a player to the other shard, as a sinkhole or the stairs up do: `to`
+-- is "caves" or "master". False and the reason when that world is not there.
+function dbg.migrate(userid, to)
+    local world_id = SHARDID.MASTER
+    if to ~= "master" then
+        world_id = nil
+        for id in pairs(Shard_GetConnectedShards()) do
+            if id ~= SHARDID.MASTER then world_id = id break end
+        end
+        if world_id == nil then return false, "no other shard is connected" end
+    end
+    if not Shard_IsWorldAvailable(world_id) then return false, "world " .. tostring(world_id) .. " is not available" end
+    for _, player in ipairs(AllPlayers) do
+        if player.userid == userid then
+            TheWorld:PushEvent("ms_playerdespawnandmigrate", { player = player, portalid = 1, worldid = world_id })
+            return true
+        end
+    end
+    return false, "no such player here"
 end
 
 -- the player to home, or to an offset from it (several players side by side)
@@ -657,7 +696,8 @@ function dbg.near(prefab, radius)
     local _, x, z = player_pos()
     local out = {}
     for _, ent in ipairs(TheSim:FindEntities(x, 0, z, radius or 20, nil, { "INLIMBO" })) do
-        if prefab == nil or ent.prefab == prefab then out[#out + 1] = describe(ent) end
+        --(no prefab: a part of something else, or a thing of the rig's own such as its light)
+        if ent.prefab ~= nil and (prefab == nil or ent.prefab == prefab) then out[#out + 1] = describe(ent) end
     end
     return out
 end

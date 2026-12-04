@@ -329,6 +329,26 @@ local env = _G.setmetatable({}, {
 })
 dbg.env = env
 
+-- Host mode: a client that hosts its world is the server too, in this one Lua
+-- state. Commands meant for the server side (their id starts with "S!") run
+-- with `dbg` being dbg.server_side: what the server prelude defines and what
+-- such commands store lives there, everything else is read from this table.
+-- The two preludes define a few helpers of the same name with different
+-- results (dbg.near, dbg.by_id, dbg.state), and scenarios keep their own notes
+-- under the same name on both sides.
+local server_side = dbg.server_side or _G.setmetatable({}, { __index = dbg })
+dbg.server_side = server_side
+rawset(server_side, "role", "server")
+-- its timeline lines carry a mark the daemon turns into the server's tag
+rawset(server_side, "log", function(...) return dbg.log("@S@", ...) end)
+local server_env = _G.setmetatable({}, {
+    __index = function(_, key)
+        if key == "dbg" then return server_side end
+        return env[key]
+    end,
+    __newindex = function(_, key, value) rawset(_G, key, value) end,
+})
+
 local function finish(id, started, ok, values, out)
     local parts = { '{"id":', quote(id), ',"ok":', ok and "true" or "false",
         ',"ms":', string.format("%.0f", now() - started) }
@@ -374,7 +394,7 @@ local function run(id, code)
     local fn, err = _G.loadstring("return " .. code, "=eval")
     if not fn then fn, err = _G.loadstring(code, "=eval") end
     if not fn then return finish(id, started, false, { n = 1, err }) end
-    _G.setfenv(fn, env)
+    _G.setfenv(fn, string.sub(id, 1, 2) == "S!" and server_env or env)
     capture = {}
     local packed = pack(_G.xpcall(fn, traceback))
     local out = capture
@@ -598,6 +618,72 @@ local function heartbeat()
         local ok, err = pcall(housekeeping)
         if not ok then dbg.last_error = tostring(err) end
     end
+end
+
+-- Changing shard (down a sinkhole, up the stairs, or a join that the master
+-- forwards to the shard the character was last in): the game hands the client
+-- the other shard's port as that server knows it, and connects there. Behind
+-- the rig's relay nothing listens on that port: the relay has a port of its
+-- own for every shard. dbg.relay(ip, ports) (from the daemon, for a client
+-- that connects through the relay) names the relay's address for this client
+-- and, for each shard's own port, the relay's port for it.
+--
+-- This is the kernel's and not a prelude's because it has to be there before
+-- anything is pushed: the master forwards a joining client within a few
+-- frames of its Lua state's start, and the map has to outlive that state
+-- (the next one makes the connection). It is kept in a file of the game's
+-- own storage. Only an address that is the relay's is touched, so a map left
+-- behind means nothing to any other server.
+if string.sub(ROLE, 1, 6) == "client" then
+    local RELAY_FILE = "dst_debugger_relay"
+    local function parse(text)
+        local ip, rest = string.match(text or "", "^([%d%.]+)|(.*)$")
+        if ip == nil then return nil end
+        local ports = {}
+        for from, to in string.gmatch(rest, "(%d+)=(%d+)") do ports[tonumber(from)] = tonumber(to) end
+        return { ip = ip, ports = ports }
+    end
+    function dbg.relay(ip, ports)
+        local text = ""
+        if ip ~= nil then
+            local pairs_ = {}
+            for from, to in pairs(ports) do pairs_[#pairs_ + 1] = tostring(from) .. "=" .. tostring(to) end
+            text = ip .. "|" .. table.concat(pairs_, ",")
+        end
+        dbg.shard_relay = parse(text)
+        TheSim:SetPersistentString(RELAY_FILE, text, false)
+        return true
+    end
+    if dbg.shard_relay == nil then
+        TheSim:GetPersistentString(RELAY_FILE, function(ok, text)
+            if ok and dbg.shard_relay == nil then dbg.shard_relay = parse(text) end
+        end)
+    end
+    local function hook_migrate()
+        local current = rawget(_G, "MigrateToServer")
+        if current == nil or current == dbg.migrate_hook then return current ~= nil end
+        dbg.real_migrate = current
+        dbg.migrate_hook = function(ip, port, ...)
+            local relay = dbg.shard_relay
+            local through = relay ~= nil and relay.ip == ip and relay.ports[tonumber(port) or -1] or nil
+            if through ~= nil then
+                dbg.log(string.format("[dst-debugger] shard change: %s:%s -> the relay's port %d",
+                    tostring(ip), tostring(port), through))
+                port = through
+            else
+                dbg.log(string.format("[dst-debugger] shard change: %s:%s (%s)", tostring(ip), tostring(port),
+                    relay == nil and "no relay" or relay.ip ~= ip and "not the relay's address"
+                    or "a port the relay does not know"))
+            end
+            pcall(dbg.flush)    --(this Lua state ends with the call below)
+            return dbg.real_migrate(ip, port, ...)
+        end
+        rawset(_G, "MigrateToServer", dbg.migrate_hook)
+        return true
+    end
+    if not hook_migrate() then dbg.tickers["kernel.migrate"] = function()
+        if hook_migrate() then dbg.tickers["kernel.migrate"] = nil end
+    end end
 end
 
 local wall_hook = _G.HandleUserCmdQueue

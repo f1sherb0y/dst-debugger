@@ -36,8 +36,17 @@ RETRY_AUTOMATION = 6.0
 OFFSET_WINDOW = 60.0     # clock bounds older than this are forgotten
 STALE_WORLD_GRACE = 8.0
 DIALOG_GRACE = 3.0
-CONNECTING_SCREENS = ("ConnectingToGamePopup", "NetworkLoginPopup", "PopupDialogScreen")
-ROLE_PATTERN = re.compile(r"^(server|client([2-9])?)$")   # client = first game client, client2.. = more
+# (LaunchingServerPopup: a hosted world with caves; its two servers take half a minute to start, with the
+#  client on the main menu under this popup)
+CONNECTING_SCREENS = ("ConnectingToGamePopup", "NetworkLoginPopup", "PopupDialogScreen", "LaunchingServerPopup",
+                      "ServerCreationScreen", "ServerSlotScreen")
+# What a game instance calls itself: "server" is the master shard (the forest), "caves" the caves' shard
+# of the same cluster, "client" the first game client, client2.. more.
+ROLE_PATTERN = re.compile(r"^(server|caves|client([2-9])?)$")
+# What a tool may ask for besides: "master" is the forest's shard wherever the players are, and "server"
+# then means the shard the rig's players are meant to be in (Hub.resolve).
+TOOL_ROLES = ("master",)
+SERVERS = ("server", "caves")
 CHARACTERS = ("wilson", "willow", "wolfgang", "wendy", "wx78", "wickerbottom", "woodie", "wes")
 
 
@@ -47,7 +56,7 @@ def valid_role(role: str) -> bool:
 
 def kind(role: str) -> str:
     """Which prelude and which automation a role gets."""
-    return "server" if role == "server" else "client"
+    return "server" if role in SERVERS else "client"
 
 
 def client_index(role: str) -> int:
@@ -63,9 +72,16 @@ def client_address(target: dict, role: str) -> str:
 
 
 def tag_of(role: str) -> str:
-    """Timeline tag: S, C, C2, C3 .. ("=" marks the rig's own lines)."""
-    return "S" if role == "server" else "C" + role[6:]
+    """Timeline tag: S, C, C2, C3 .. ("=" marks the rig's own lines). Of two shards the one the players
+    are meant to be in is S (Hub.tag); here the other one is M (the master) or V (the caves)."""
+    return {"server": "S", "caves": "V"}.get(role) or "C" + role[6:]
 PRELUDES = ("prelude_common.lua", "prelude_{role}.lua", "trace.lua")  # pushed in order at hello
+# Host mode: the first client hosts its own world and is the server as well. What is sent to "server" then
+# goes to that client with this mark on its id; the kernel runs it with the server prelude's `dbg`
+# (kernel.lua, "Host mode"), and lines logged from there carry SERVER_LINE.
+SERVER_SIDE = "S!"
+SERVER_LINE = "@S@ "
+HOST = "client"
 DEBUG = bool(os.environ.get("DST_DEBUGGER_DEBUG"))
 
 
@@ -162,7 +178,8 @@ class Hub:
         self.seq = 0
         self.marks: dict[str, int] = {}
         # on_world: {name: lua} run in the client each time it enters a world
-        self.want: dict = {"connect": None, "character": config.CFG["character"], "on_world": {}}
+        # host: {"name": the world's server name} when the first client is to host its own world
+        self.want: dict = {"connect": None, "host": None, "character": config.CFG["character"], "on_world": {}}
         self.started = time.time()
         config.RUN.mkdir(exist_ok=True)
         self.timeline = config.TIMELINE.open("a", buffering=1, encoding="utf-8")
@@ -243,26 +260,77 @@ class Hub:
             session.sample_clock(upper, lower)
         return session
 
+    def hosting(self) -> bool:
+        """The first client is (to be) the server too. Caller holds the lock."""
+        host = self.want.get("host")
+        return bool(host) and not host.get("caves")
+
+    def hosted(self) -> bool:
+        """The first client hosts the world, one way or the other: it is the server itself, or (a world
+        with caves) the game runs two servers for it and the client joins them. Caller holds the lock."""
+        return bool(self.want.get("host"))
+
+    def shard(self) -> str:
+        """The role of the shard the rig's players are meant to be in. Caller holds the lock."""
+        return "caves" if self.want.get("shard") == "caves" else "server"
+
+    def resolve(self, role: str) -> str:
+        """A role a tool asked for -> the role of the instance that answers. Caller holds the lock."""
+        if role == "master":
+            return "server"
+        return self.shard() if role == "server" else role
+
+    def tag(self, role: str) -> str:
+        """Timeline tag of an instance: the players' shard is S. Caller holds the lock."""
+        if kind(role) != "server":
+            return tag_of(role)
+        if role == self.shard():
+            return "S"
+        return "M" if role == "server" else "V"
+
+    def relay_code(self, role: str) -> str:
+        """Lua for a client: where the shards are reached from its side of the link (the game hands a
+        client that changes shard the server's own port; the kernel's MigrateToServer puts the relay's
+        in its place, see kernel.lua). Without arguments when the client is not behind the relay. Caller
+        holds the lock."""
+        target = self.want.get("connect")
+        if not target:
+            return "return dbg.relay()"
+        cfg = config.CFG
+        ports = (f"[{int(cfg['server_port'])}] = {int(cfg['expose_port'])}, "
+                 f"[{int(cfg['caves_port'])}] = {int(cfg['caves_expose_port'])}")
+        return f"return dbg.relay({json.dumps(client_address(target, role))}, {{ {ports} }})"
+
     def push_preludes(self, session: Session) -> None:
         """Caller holds the lock."""
         role = session.role
-        for name in PRELUDES:
+        if kind(role) == "client":
+            # first of all: a client that the master forwards has a few frames (kernel.lua, dbg.relay)
+            self.queues[role].append((f"prelude:{session.boot}:relay", self.relay_code(role)))
+        for index, name in enumerate(PRELUDES):
             name = name.format(role=kind(role))
             path = config.LUA / name
             if path.exists():
                 self.queues[role].append((f"prelude:{session.boot}:{name}", path.read_text(encoding="utf-8")))
+            if index == 0 and role == HOST and self.hosting():
+                # the server's helpers, on the server side of the hosting client
+                path = config.LUA / "prelude_server.lua"
+                self.queues[role].append((f"{SERVER_SIDE}prelude:{session.boot}:{path.name}",
+                                          path.read_text(encoding="utf-8")))
 
     def push_tags(self) -> None:
         """Tell the server which timeline tag belongs to which user id, so its
         trace lines can say whose they are. Caller holds the lock."""
         tags = {s.state["userid"]: tag_of(role) for role, s in self.sessions.items()
                 if kind(role) == "client" and s.state.get("userid")}
-        server = self.sessions.get("server")
-        if not tags or server is None or not server.alive():
+        if not tags or self.hosting():
             return
         table = ", ".join(f"[{json.dumps(userid)}] = {json.dumps(tag)}" for userid, tag in sorted(tags.items()))
-        self.queues["server"].append((f"auto:tags:{uuid.uuid4().hex[:6]}",
-                                      f"dbg.player_tags = {{ {table} }} return true"))
+        for role in SERVERS:
+            server = self.sessions.get(role)
+            if server is not None and server.alive():
+                self.queues[role].append((f"auto:tags:{uuid.uuid4().hex[:6]}",
+                                          f"dbg.player_tags = {{ {table} }} return true"))
         self.cond.notify_all()
 
     def set_state(self, session: Session, state: dict) -> None:
@@ -306,13 +374,26 @@ class Hub:
             for name, code in (self.want.get("on_world") or {}).items():
                 queue.append((f"auto:on_world:{name}:{uuid.uuid4().hex[:6]}", code))
             self.cond.notify_all()
+        # In the cluster but not in the shard asked for (`up --caves`, or `up` after it): the shard the
+        # character is in sends it to the other one, as a sinkhole or the stairs up would.
+        below = bool(session.state.get("cave"))
+        # (Only while the rig wants its clients in a world at all: `down` wants neither, and its leaving
+        #  client was sent upstairs first, into two servers that were stopped the next second.)
+        if (phase == "world" and (self.want.get("connect") or self.want.get("host"))
+                and self.in_cluster(session.role)
+                and below != (self.shard() == "caves") and self.shard_up(self.shard()) and due("migrate")):
+            here, there = ("caves" if below else "server"), ("master" if below else "caves")
+            self.queues[here].append((f"auto:migrate:{uuid.uuid4().hex[:6]}",
+                                      f"return dbg.migrate({json.dumps(session.state.get('userid'))}, {json.dumps(there)})"))
+            self.add_line("=", f"{session.role} is in the {'caves' if below else 'forest'} -> sent to the {there} shard")
+            self.cond.notify_all()
+        if self.hosted():
+            return self.automate_host(session, queue, due)
         target = self.want.get("connect")
-        server = self.sessions.get("server")
-        server_up = (server is not None and server.alive() and server.ready
-                     and server.state.get("phase") == "world")
+        server_up = self.shard_up("server")
         # In a world that is not the rig server's (it restarted, or the client was
         # elsewhere): go back to the menu, the branch below then reconnects.
-        if target and phase == "world" and not self.joined(session.role):
+        if target and phase == "world" and not self.in_cluster(session.role):
             if server_up:
                 session.stale_since = session.stale_since or t
                 if t - session.stale_since > STALE_WORLD_GRACE and due("leave"):
@@ -355,15 +436,80 @@ class Hub:
             self.add_line("=", f"{session.role} auto-spawn as {character}")
             self.cond.notify_all()
 
+    def automate_host(self, session: Session, queue: deque, due) -> None:
+        """Host mode: from the menu into the client's own world. Caller holds the lock."""
+        if session.role != HOST:
+            return
+        phase, screen = session.state.get("phase"), session.state.get("screen")
+        t = time.time()
+        caves = bool(self.want["host"].get("caves"))
+        # (a world with caves is run by two servers the game started: there the client is no server, and
+        #  whether the world is the right one is for `up --host --caves` to say, by its name)
+        if phase == "world" and bool(session.state.get("mastersim")) == caves:
+            # in somebody else's world (the rig server's, from before): back to the menu
+            session.stale_since = session.stale_since or t
+            if t - session.stale_since > STALE_WORLD_GRACE and due("leave"):
+                queue.append((f"auto:leave:{uuid.uuid4().hex[:6]}", "return dbg.leave()"))
+                self.add_line("=", f"{session.role} is in a world it does not host -> leaving")
+                self.cond.notify_all()
+        else:
+            session.stale_since = None
+        # (also on an empty loading screen: a join that failed before host mode began leaves its dialog there)
+        if phase in ("loading", "frontend") and screen == "PopupDialogScreen":
+            session.dialog_since = session.dialog_since or t
+            if t - session.dialog_since > DIALOG_GRACE and due("dismiss"):
+                queue.append((f"auto:dismiss:{uuid.uuid4().hex[:6]}",
+                              "local ok, text = dbg.dismiss() "
+                              "dbg.log('[dst-debugger] dismissed dialog: ' .. tostring(text)) return ok"))
+                self.add_line("=", f"{session.role} is stuck on a dialog instead of hosting -> dismissing it")
+                self.cond.notify_all()
+        else:
+            session.dialog_since = None
+        # (from whatever the menu shows, as a connect is: a daily gift waiting to be opened stays unopened;
+        #  dbg.host_world itself says no while the save index is not loaded yet)
+        if phase == "frontend" and screen and screen not in CONNECTING_SCREENS and due("host"):
+            name = self.want["host"].get("name") or "dst-debugger host"
+            queue.append((f"auto:host:{uuid.uuid4().hex[:6]}",
+                          f"local ok, why = dbg.host_world({json.dumps(name)}, false, {'true' if caves else 'false'}) "
+                          "if not ok then dbg.log('[dst-debugger] cannot host: ' .. tostring(why)) end return ok"))
+            self.add_line("=", f"{session.role} auto-host -> {name}")
+            self.cond.notify_all()
+        character = self.want.get("character")
+        if character and phase == "lobby" and due("spawn"):
+            queue.append((f"auto:spawn:{uuid.uuid4().hex[:6]}", f"return dbg.autospawn({json.dumps(character)})"))
+            self.add_line("=", f"{session.role} auto-spawn as {character}")
+            self.cond.notify_all()
+
     def joined(self, role: str = "client") -> bool:
         """That client is in the world the rig server is running. Caller holds the lock."""
-        client, server = self.sessions.get(role), self.sessions.get("server")
+        if self.hosting():
+            host = self.sessions.get(HOST)
+            return (role == HOST and host is not None and host.alive()
+                    and host.state.get("phase") == "world" and bool(host.state.get("mastersim")))
+        client, server = self.sessions.get(role), self.sessions.get(self.shard())
         if client is None or server is None or not client.alive() or not server.alive():
             return False
         return (client.state.get("phase") == "world" and server.state.get("phase") == "world"
                 and client.state.get("session") is not None
                 and client.state.get("session") == server.state.get("session")
+                and bool(client.state.get("cave")) == (self.shard() == "caves")
                 and (server.state.get("players") or 0) >= 1)
+
+    def shard_up(self, role: str) -> bool:
+        """That shard's instance is in its world and has the rig's helpers. Caller holds the lock."""
+        server = self.sessions.get(role)
+        return (server is not None and server.alive() and server.ready
+                and server.state.get("phase") == "world")
+
+    def in_cluster(self, role: str = "client") -> bool:
+        """That client is in a world of the rig's cluster, whichever shard. Caller holds the lock."""
+        client = self.sessions.get(role)
+        if client is None or not client.alive() or client.state.get("phase") != "world":
+            return False
+        mine = client.state.get("session")
+        return mine is not None and any(
+            server is not None and server.alive() and server.state.get("session") == mine
+            for server in (self.sessions.get(name) for name in SERVERS))
 
     # ---- game side ------------------------------------------------------
     def poll(self, role: str, boot: str, clock: tuple, state: dict | None):
@@ -393,10 +539,13 @@ class Hub:
     def push(self, role: str, boot: str, clock: tuple, payload: dict) -> None:
         with self.cond:
             session = self.touch(role, boot, clock)
-            tag = tag_of(role)
+            tag = self.tag(role)
             first = int(payload.get("first", 0))
             for index, (stamp, text) in enumerate(payload.get("logs", ())):
-                self.add_line(tag, text, stamp, session, first + index)
+                if text.startswith(SERVER_LINE):        # from the server side of a hosting client
+                    self.add_line("S", text[len(SERVER_LINE):], stamp, session, first + index)
+                else:
+                    self.add_line(tag, text, stamp, session, first + index)
             for result in payload.get("results", ()):
                 self.on_result(session, result)
             if "state" in payload:
@@ -407,13 +556,16 @@ class Hub:
     def on_result(self, session: Session, result: dict) -> None:
         """Caller holds the lock."""
         cmd_id = result.get("id", "")
+        if cmd_id.startswith(SERVER_SIDE):
+            result = dict(result, id=cmd_id[len(SERVER_SIDE):])
+            cmd_id = result["id"]
         if cmd_id.startswith("prelude:"):
             name = cmd_id.rsplit(":", 1)[-1]
             if result.get("ok"):
                 if name == PRELUDES[-1]:
                     session.ready = True
                     self.add_line("=", f"{session.role} ready")
-                    if session.role == "server":
+                    if kind(session.role) == "server":
                         self.push_tags()      # a new server Lua state has forgotten them
             else:
                 session.prelude_error = f"{name}: {result.get('error')}"
@@ -429,7 +581,11 @@ class Hub:
     def eval(self, role: str, code: str, timeout: float, wait_for_instance: float) -> dict:
         cmd_id = uuid.uuid4().hex[:10]
         deadline = time.time() + timeout
+        sent_id = cmd_id
         with self.cond:
+            if role in ("server", "master") and self.hosting():
+                role, sent_id = HOST, SERVER_SIDE + cmd_id
+            role = self.resolve(role)
             connect_deadline = time.time() + wait_for_instance
             while True:
                 session = self.sessions.get(role)
@@ -441,13 +597,13 @@ class Hub:
                             "disconnected": True}
                 self.cond.wait(0.2)
             boot = session.boot
-            self.queues[role].append((cmd_id, code))
+            self.queues[role].append((sent_id, code))
             self.cond.notify_all()
             while cmd_id not in self.results:
                 remaining = deadline - time.time()
                 if remaining <= 0:
                     try:
-                        self.queues[role].remove((cmd_id, code))
+                        self.queues[role].remove((sent_id, code))
                     except ValueError:
                         pass
                     current = self.sessions.get(role)
@@ -459,9 +615,19 @@ class Hub:
 
     def status(self) -> dict:
         with self.cond:
+            sessions = {role: s.as_dict() for role, s in self.sessions.items()}
+            if self.hosting():
+                # the hosting client answers for the server: same instance, same state
+                sessions.pop("server", None)
+                host = self.sessions.get(HOST)
+                if host is not None and host.state.get("mastersim"):
+                    sessions["server"] = dict(host.as_dict(), role="server", hosted=True)
             return {
                 "uptime": round(time.time() - self.started, 1),
-                "sessions": {role: s.as_dict() for role, s in self.sessions.items()},
+                "sessions": sessions,
+                "hosting": self.hosting(),
+                "hosted": self.hosted(),
+                "shard": self.shard(),
                 "want": self.want,
                 "joined": self.joined(),
                 "joined_roles": {role: self.joined(role) for role in self.sessions if kind(role) == "client"},
@@ -475,8 +641,8 @@ class Hub:
         self.drain(force=True)
         pattern = re.compile(grep) if grep else None
         ex_pattern = re.compile(exclude) if exclude else None
-        tag = tag_of(role) if role and valid_role(role) else None
         with self.cond:
+            tag = self.tag(self.resolve(role)) if role and (valid_role(role) or role in TOOL_ROLES) else None
             out = []
             for seq, ms, line_tag, text in self.lines:
                 if seq <= since:
@@ -581,7 +747,7 @@ class Handler(BaseHTTPRequestHandler):
         text = raw.decode("utf-8", errors="replace")
         if path == "/eval":
             role = query.get("role", "client")
-            if not valid_role(role):
+            if not valid_role(role) and role not in TOOL_ROLES:
                 self.reply_json({"ok": False, "error": f"unknown role {role}"}, 400)
                 return
             result = hub.eval(role, text, float(query.get("timeout", 10)), float(query.get("connect", 0)))
@@ -593,9 +759,18 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, b"ok\n")
         elif path == "/want":
             with hub.cond:
+                hosted = hub.hosting()
                 hub.want.update(json.loads(text or "{}"))
                 for session in hub.sessions.values():
                     session.last_auto.clear()
+                for role, session in hub.sessions.items():
+                    if kind(role) == "client" and session.alive():
+                        hub.queues[role].append((f"auto:relay:{uuid.uuid4().hex[:6]}", hub.relay_code(role)))
+                host = hub.sessions.get(HOST)
+                if hub.hosting() and not hosted and host is not None and host.alive():
+                    host.ready = False      # it needs the server's helpers as well now
+                    host.prelude_error = None
+                    hub.push_preludes(host)
                 hub.cond.notify_all()
             self.reply_json(hub.want)
         elif path == "/forget":

@@ -86,6 +86,8 @@ def run(t):
 | [Observing](docs/en/observing.md) | Screenshots, timeline, server console, error recovery |
 | [Network](docs/en/network.md) | Profiles, per-client links, client staleness detection |
 | [Multiplayer & Server Mods](docs/en/multiplayer.md) | Multi-client testing, other server mods |
+| [Host mode](docs/en/host.md) | No dedicated server: the client hosts its own world |
+| [Caves](docs/en/caves.md) | A second shard: scenarios run underground |
 | [Scenarios](docs/en/scenarios.md) | Writing scenarios, helpers, long runs |
 | [World Changes](docs/en/world.md) | Auto-revive, hostile cleanup, and other exceptions |
 | [Internals](docs/en/internals.md) | Architecture, layout, engine quirks |

@@ -22,6 +22,17 @@ cp debugger.example.toml debugger.toml   # 按本机环境修改
 
 `dstd` 是 `dst-debugger` 的简称。
 
+## 游戏更新之后
+
+游戏客户端在下一次启动时由 Steam 更新（`dstd client restart` 就是一次启动）；专用服务器是另一个 Steam 应用，按 Steam 自己的节奏更新。两者版本不一致时客户端进不了服：`dstd status` 和 `dstd up` 会提示 `build mismatch`。立即更新服务器：
+
+```sh
+steamcmd +force_install_dir "<库>/steamapps/common/Don't Starve Together Dedicated Server" \
+         +login anonymous +app_update 343050 +quit
+```
+
+集群、模组和引导脚本都不在该目录下，更新不影响它们。想知道一次更新改了哪些游戏规则，对比两个版本的 `data/databundles/scripts.zip` 即可。
+
 ## `debugger.toml`（本机配置）
 
 不纳入 git。支持覆盖 `dbg/config.py` 中 `DEFAULTS` 的任意键；路径支持 `~` 或相对仓库根目录。
@@ -34,6 +45,7 @@ cp debugger.example.toml debugger.toml   # 按本机环境修改
 | `default_profile` | 首次启动的默认网络档位 | `good` |
 | `host_ip`, `ns_ip` | 独立网络命名空间子网 | `10.99.0.1`, `10.99.0.2` |
 | `server_window` | 启动服务器时自动打开日志窗口 | `false` |
+| `host_world` | [主机模式](host.md)测试世界的名称（按名称查找存档位） | `dst-debugger host` |
 | `[mods.<name>] repo` | 被测模组仓库路径 | 无 |
 | `default_mod` | 未指定 `--mod` 时的默认模组 | 仅配置一个模组时自动选中 |
 | `[server_mod_install."workshop-<id>"]` | 非创意工坊目录服务器模组的 `source` 路径与 `server_only` 标记 | 无 |

@@ -9,7 +9,9 @@
 | 命令 | 说明 |
 |---|---|
 | `up [profile] [--clients N] [--character X] [--no-client]` | 启动守护进程、网络链路、服务器与客户端，并进服选角 |
-| `down [--nosave] [--quit-client]` | 存档并关闭服务器、清理命名空间、停止守护进程 |
+| `up --caves` | [洞穴](caves.md)：启动第二个分片，角色被送到地下 |
+| `up --host [--caves] [--character X]` | [主机模式](host.md)：不启动专用服务器，由客户端 1 自己开世界（加 `--caves`：带洞穴的世界） |
+| `down [--nosave] [--quit-client]` | 存档并关闭服务器、清理命名空间、停止守护进程（主机模式：保存世界并回到主菜单） |
 | `status`（`st`） | 查看各端运行状态与时钟同步精度 |
 | `server start\|stop\|restart\|kill\|log\|send <line>` | 控制专用服务器；`send` 发送控制台命令 |
 | `server show\|hide` | 打开或关闭服务器日志终端窗口 |
@@ -26,7 +28,8 @@
 | 命令 | 说明 |
 |---|---|
 | `c '<lua>'`, `c2` .. `c9` | 在指定客户端执行 Lua |
-| `s '<lua>'` | 在服务器执行 Lua |
+| `s '<lua>'` | 在服务器执行 Lua（带[洞穴](caves.md)时：角色所在的分片） |
+| `eval master '<lua>'`、`eval caves '<lua>'` | 在地面分片 / 洞穴分片执行 Lua |
 | `m '<lua>'` | 在客户端的被测模组环境中执行 Lua |
 | `wait <role> '<expr>'` | 阻塞等待表达式为真（游戏内每 tick 检查一次） |
 

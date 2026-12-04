@@ -59,6 +59,53 @@ timeline, hot reload, scripted scenarios. User documentation is `README.md`
 7. **Privacy.** No user ids, account names or home paths in tracked files,
    commit messages or requests to outside services.
 
+## Host mode
+
+`dstd up --host`: no dedicated server, client 1 hosts its own world and is
+the server too (`docs/host.md`). What to keep in mind when changing it:
+
+- The daemon sends what is meant for the server to the client with the id
+  prefix `S!`; the kernel runs it with `dbg.server_side` (`dbg.role ==
+  "server"`, reads fall back to the client's `dbg`), and its log lines come
+  back with the tag `S`. The server prelude is pushed after the client's.
+- **The player's saves.** Host mode creates and loads worlds through the
+  game's own screens, in the player's own save folder. It may act only on the
+  main menu with a valid save index, finds its slot by the world's name,
+  refuses a slot whose caves do not match what was asked or that has anything
+  in it, and `up --host` compares
+  checksums of every other slot's settings files before and after. Do not
+  weaken any of these, and do not add a path that picks a slot by number. A
+  Lua state that is not the front end (world generation) has an empty save
+  index: every slot looks free there.
+- Scenarios read `t.host`; `HOST = False` skips one. `T.lines` gives the
+  host's own trace lines a second time with the role `S`.
+- **With caves** (`up --host --caves`) the game starts two servers for the
+  world and keeps the client on the main menu under `LaunchingServerPopup`
+  for half a minute. Asking it to host again there makes another world and
+  stops the servers of the one before: that happened, 37 worlds in a quarter
+  of an hour. Three things stand against it and none may go: `dbg.host_world`
+  refuses while the creation screens or that popup are up; it records the
+  slots it makes and makes no second one for a name; `up --host` refuses when
+  several slots carry the name. A new screen on the way into a world belongs
+  in `CONNECTING_SCREENS`.
+
+## Caves
+
+`dstd up --caves` (`docs/caves.md`): a second shard of the rig's cluster.
+
+- Roles: `server` is the shard the players are meant to be in (`want.shard`),
+  `master` and `caves` name one whatever the players do; `Hub.resolve`.
+  What is the cluster's (calendar, season, saving) goes to `master`.
+- A client changes shard through the kernel's `MigrateToServer` hook and the
+  relay map `dbg.relay` keeps in the game's storage (`kernel.lua`). It is the
+  kernel's because the master forwards a joining client before any prelude
+  arrives; the daemon sends the map first of all at every hello.
+- The automation moves a character that is in the wrong shard, but only
+  while the rig wants its clients in a world (`want.connect` or `want.host`).
+- A local-only server takes a game port from 10998 to 11018 only.
+- The light over the arena has no prefab: helpers that list entities leave
+  such entities out.
+
 ## Which command applies a change
 
 | Changed | Applied by |

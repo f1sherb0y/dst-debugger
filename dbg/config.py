@@ -26,6 +26,11 @@ DEFAULTS = {
     "cluster": "DSTDebugger",
     "server_port": 10998,      # the real dedicated server, on the host
     "expose_port": 10999,      # the shaped relay endpoint clients connect to
+    # The caves (`dst-debugger up --caves`): a second shard of the same cluster. Its own game port, the
+    # relay endpoint for it, and the port the two shards talk to each other on (on 127.0.0.1).
+    "caves_port": 11001,       # (a LAN-only server takes a port from 10998 to 11018 and no other)
+    "caves_expose_port": 11000,
+    "shard_port": 10888,
     "host_ip": "10.99.0.1",
     "ns_ip": "10.99.0.2",
     "netns": "dstq",
@@ -34,6 +39,9 @@ DEFAULTS = {
     # without it a jitter delays every packet on its own and shuffles them.
     "netem_extra": "",
     "tmux_session": "dst-debugger",
+    # Host mode (`dst-debugger up --host`): the server name of the world the client hosts. The save slot
+    # of that name is loaded; when there is none, a new world is made in the next free slot.
+    "host_world": "dst-debugger host",
     # The server's console in a terminal window (`dst-debugger server show`): opened with the server when
     # true. The terminal program ("" = the first found of xterm, ghostty, alacritty ..: an xterm is an X
     # window and can be put below the game windows) and, for xterm, its font.
@@ -209,6 +217,7 @@ CLIENT_KLEI = PROTON_KLEI if CLIENT_IS_PROTON else NATIVE_KLEI
 SERVER_KLEI = NATIVE_KLEI
 CLUSTER_DIR = SERVER_KLEI / CFG["cluster"]
 SHARD_DIR = CLUSTER_DIR / "Master"
+CAVES_DIR = CLUSTER_DIR / "Caves"
 
 DAEMON_URL = f"http://127.0.0.1:{CFG['daemon_port']}"
 TIMELINE = RUN / "timeline.log"
@@ -232,6 +241,10 @@ def client_log() -> Path:
 
 def server_log() -> Path:
     return SHARD_DIR / "server_log.txt"
+
+
+def caves_log() -> Path:
+    return CAVES_DIR / "server_log.txt"
 
 
 def game_path(path: Path, proton: bool) -> str:

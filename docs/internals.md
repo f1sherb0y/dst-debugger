@@ -58,12 +58,17 @@ scenarios/             内置自检场景              run/             时间�
 - 专用服务器每帧仅处理一个客户端 tick 的 RPC，单玩家排队超过 20 个会被丢弃（`Rate limiting RPCs from ..`）；时间线中的 `rpc<` 记录在入队前。
 - `Inventory:DestroyContents()` 只删除每叠中的 1 个而非整叠，完整清空请用 `dbg.empty_inventory()`。
 - 命令行参数 `-nosound` 会导致客户端加载 prefab 时崩溃。
+- 存档索引（`ShardSaveGameIndex`）只在主菜单的 Lua 状态里有效；世界生成期间是另一个 Lua 状态，索引为空且标记为 `invalid`，此时所有存档位看起来都是空的。
+- 主机上没有 RPC：角色状态图不接受的点击不会被丢弃，而是当场以失败执行（`EntityScript:PushBufferedAction`）。工具动作的前摇（`prechop`、`premine` 等标签，不带 `busy`）期间的点击即属此类。
+- 仅本地的专用服务器只接受 10998 到 11018 的游戏端口：给别的端口不会报错，而是改用 10999。
+- 客户端换分片时拿到的是另一个分片自己的端口，并由下一个 Lua 状态去连接（`MigrateToServer` → `StartNextInstance`）。主分片会在加入后的几帧内把客户端转到角色存档所在的分片。两者都会绕过中继，除非在这次调用里改写端口，而且改写必须在 Lua 状态一启动就到位：这由内核负责（`dbg.relay`），端口表存在游戏自己的存储里。
+- 开带洞穴的世界时，客户端会在主菜单上停留半分钟（`LaunchingServerPopup`），等游戏自己的两个服务器启动（`TheSystemService:StartDedicatedServers`）；此时再开另一个世界会把它们关掉。不带洞穴的世界则立刻离开菜单。
 - 游戏通过 `../mods` 访问模组：不列出符号链接目录，且隐藏 Steam 未标记为已订阅的 `workshop-*` 目录。
 - XWayland 下的游戏窗口可用 `wmctrl -i -r <id> -e 0,x,y,w,h` 移动和缩放。
 
 ## 尚未支持
 
-- 主机模式（客户端本地建服）。
+- 主机世界上的服务器模组与多客户端（主机模式本身见[主机模式](host.md)）。
 - 客户端 1 为 Linux 原生版（非 Proton）时的多开。
 - 同一链路上下行不对称延迟。
-- 场景中的真实鼠标拖拽。
+- 场景中的真实鼠标拖拽（单次点击可用虚拟鼠标 `t.point` / `t.press`，见[场景编写](scenarios.md)）。

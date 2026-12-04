@@ -22,6 +22,17 @@ cp debugger.example.toml debugger.toml   # edit for your machine
 
 `dstd` is shorthand for `dst-debugger`.
 
+## After a game update
+
+Steam updates the game client when it is next launched (`dstd client restart` is such a launch); the dedicated server is a Steam app of its own and is updated on Steam's schedule. Until both are on one build the client cannot join: `dstd status` and `dstd up` say `build mismatch`. To update the server at once:
+
+```sh
+steamcmd +force_install_dir "<library>/steamapps/common/Don't Starve Together Dedicated Server" \
+         +login anonymous +app_update 343050 +quit
+```
+
+The cluster, its mods and the bootstrap live outside that folder and are kept. What an update changed in the game's rules shows in a diff of `data/databundles/scripts.zip` of the two builds.
+
 ## `debugger.toml` (machine config)
 
 Not tracked in git. Any key from `DEFAULTS` in `dbg/config.py` can be set; paths may start with `~` or be relative to the repo root.
@@ -34,6 +45,7 @@ Not tracked in git. Any key from `DEFAULTS` in `dbg/config.py` can be set; paths
 | `default_profile` | Network profile on fresh start | `good` |
 | `host_ip`, `ns_ip` | Subnet for the network namespace | `10.99.0.1`, `10.99.0.2` |
 | `server_window` | Open the server log terminal automatically | `false` |
+| `host_world` | Name of the [host mode](host.md) test world (its slot is found by this name) | `dst-debugger host` |
 | `[mods.<name>] repo` | Path to a mod repository under test | none |
 | `default_mod` | Default mod when `--mod` is omitted | The sole configured mod |
 | `[server_mod_install."workshop-<id>"]` | `source` folder and `server_only` flag for server mods outside Workshop | none |

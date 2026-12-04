@@ -6,6 +6,8 @@ import time
 from dbg import mods, rig
 
 PROBES = 12
+# not for a hosting client: there is no link to measure
+HOST = False
 
 
 def run(t):

@@ -26,6 +26,7 @@ import collections
 import functools
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -39,6 +40,25 @@ from .config import CFG, PROFILES
 
 SCENARIOS = config.ROOT / "scenarios"
 REPORTS = config.RUN / "reports"
+
+
+# Host mode (`dst-debugger up --host`): the client hosts its world and is the server itself. There is no
+# link to shape and nothing to predict, so a scenario runs once, with this in the place of the link's name.
+HOST_NET = "host"
+
+
+def hosting(dbg) -> bool:
+    return bool(dbg.status().get("hosting"))
+
+
+def server_roles(dbg) -> list[str]:
+    """The instances to ask about the server's side: none of its own in host mode, where the client's
+    answer is the server's."""
+    return [] if hosting(dbg) else ["server"]
+
+
+class Skip(Exception):
+    """The scenario does not apply to the way the rig runs right now (host mode); not a verdict."""
 
 
 class Fail(Exception):
@@ -235,6 +255,9 @@ class T:
         self.name = name
         self.predict = predict
         self.net = net
+        self.host = net == HOST_NET        # the client is the server: no link, no prediction, no second client
+        # underground (`up --caves`): "server" is the caves' shard, the clock is the master's, and it is dark
+        self.cave = dbg.status().get("shard") == "caves"
         self.verbose = verbose
         spec = config.mod_or_none()
         self.mod_name = spec["modname"] if spec else None       # None: no mod under test is configured
@@ -244,6 +267,7 @@ class T:
         self.slow_waits: dict[str, float] = {}  # wait expression -> average ms per frame
         self.character: str | None = None  # what become() changed the first client's character to
         self.camera: float | None = None   # the heading before straight_camera()
+        self.tracing_place = False         # trace_place() is on
         self.spans: list[tuple[str, float, float]] = []  # what the rig did when: (helper, from, to), time.monotonic()
         self.depth = 0                     # inside a helper: what it calls is its own time
         # "The player" of the server's helpers is the first client's character, whoever joined first:
@@ -306,7 +330,18 @@ class T:
             flush_logs(self.dbg)
         else:
             time.sleep(settle)
-        return [(ms, tag, text) for _, ms, tag, text in self.dbg.logs(mark=mark, grep=grep, role=role)["lines"]]
+        server = role in ("S", "server")
+        rows = self.dbg.logs(mark=mark, grep=grep, role=None if self.host and server else role)["lines"]
+        out = [(ms, tag, text) for _, ms, tag, text in rows]
+        if self.host and (role is None or server):
+            # A host is its own server: what its trace saw is what the server did. Its trace lines are
+            # given a second time as the server's, so that a scenario that asks what the server performed
+            # is answered the same way with and without a dedicated server.
+            twins = [(ms, "S", text) for ms, tag, text in out if tag == "C" and text.startswith("[t] ")]
+            if server:
+                out = [row for row in out if row[1] == "S"]
+            out = sorted(out + twins, key=lambda row: row[0])
+        return out
 
     # ---- expectations ---------------------------------------------------
     def check(self, condition, message: str) -> None:
@@ -342,10 +377,26 @@ class T:
         first = self.player(1)
         first.settle()
         far = self.server("local x, z = dbg.home() return dbg.player():GetDistanceSqToPoint(x, 0, z) > 1600")
+        if self.cave:
+            # the calendar and the time of day are the master's, the caves follow it
+            self.dbg.call("master", f"dbg.mild_season() {clock}return true")
+            clock = ""
         with self.clean_link(far):
             removed = self.server(f"dbg.mild_season() {clock}dbg.go_home() dbg.reset_player() return dbg.clear({clear})")
             first.arrive()
+        if self.cave:
+            self.light()
         self.step(f"arena ready ({removed} entities removed)")
+
+    def light(self, on: bool = True, radius: float = 40) -> None:
+        """The rig's light over home, for the server and for every client (the caves are always dark, and
+        an arena there is lit; the rules of the dark are the game's wherever it does not reach).
+        `light(False)` takes it away: a scenario about the dark underground."""
+        x, z = self.dbg.call("server", "return dbg.home()")
+        code = f"return dbg.light({x}, {z}, {radius})" if on else "return dbg.light()"
+        self.server(code)
+        for role in mods.client_roles(self.dbg):
+            self.dbg.call(role, code, timeout=5)
 
     def clean_link(self, wanted: bool = True):
         """For a far teleport. The client then has a whole neighbourhood to
@@ -357,7 +408,7 @@ class T:
 
         class Trip:
             def __enter__(self):
-                self.slow = wanted and t.net not in (None, "good", "off")
+                self.slow = wanted and t.net not in (None, "good", "off", HOST_NET)
                 if self.slow:
                     set_net(t.dbg, "good", settle=0)  # nothing is clicked on this link
 
@@ -415,6 +466,10 @@ class T:
         self.dbg.eval("client", "return dbg.isolate_input(900)", timeout=5)
         if self.predict is not None:
             set_predict(self.dbg, self.predict)
+        # The change is not part of what the scenario measures: a client in the character selection is not
+        # simulating, and a host's world stands still with it (dens, 2026-12-01: three seconds at 0 ticks,
+        # and the run was called void for a hidden window).
+        pace_reset(self.dbg)
         self.step(f"playing {character}")
 
     def give(self, prefab: str, count: int = 1) -> None:
@@ -444,6 +499,32 @@ class T:
         """How many items the cursor stack holds on the server (0: nothing on the cursor)."""
         return self.server("local item = dbg.player().components.inventory:GetActiveItem() if item == nil then return 0 end "
                            "return item.components.stackable ~= nil and item.components.stackable:StackSize() or 1")
+
+    def point(self, x: float | None = None, z: float | None = None, entity: int | None = None) -> None:
+        """The mouse of this scenario: over the world point (x, z), and over `entity` (a network id) if one is
+        given. The game's own questions about the mouse are answered with it until the scenario ends or
+        point() takes it away (dbg.point in the client prelude says what that covers)."""
+        if x is None:
+            self.client("return dbg.point()")
+        else:
+            self.client(f"return dbg.point({x}, {z}, {lua(entity)})")
+
+    def press(self, control: str, down: bool | None = None, hold: float = 0.1) -> None:
+        """A control (the name of one of the game's CONTROL_ constants, "CONTROL_SECONDARY") pressed and let
+        go again after `hold` seconds, as the game hears it from the mouse or the keyboard; down=True only
+        presses, down=False only lets go."""
+        if down is None:
+            self.client(f"return dbg.press({control}, true)")
+            time.sleep(hold)
+            self.client(f"return dbg.press({control}, false)")
+        else:
+            self.client(f"return dbg.press({control}, {lua(down)})")
+
+    def click(self, control: str, count: int = 1, gap: float = 0.15) -> None:
+        """A click of a control, or `count` of them `gap` seconds apart (2: a double click), timed inside the
+        game; returns when the last one has been let go."""
+        self.client(f"return dbg.click({control}, {count}, {gap})")
+        time.sleep((count - 1) * gap + 0.3)
 
     def straight_camera(self, heading: float = 90) -> None:
         """Look along a world axis for the rest of the scenario. A dragged box
@@ -511,8 +592,9 @@ class T:
             local boat = SpawnPrefab({lua(prefab)})
             boat.Transform:SetPosition({bx}, 0, {bz})
             return boat.Network:GetNetworkID()""")
-        self.wait_replicated([boat])
+        # (the boat first comes into the client's sight on the way: open sea can be hundreds of units from home)
         self.travel(bx, bz, "the character to arrive at the boat")
+        self.wait_replicated([boat])
         self.wait_client("ThePlayer:GetCurrentPlatform() ~= nil", 10, "the client to see the character on the boat")
         self.wait_server("dbg.player():GetCurrentPlatform() ~= nil", 10, "the server to see the character on the boat")
         self.step(f"on the boat at ({bx:.0f}, {bz:.0f})")
@@ -543,6 +625,18 @@ class T:
         if self.camera is not None:
             self.client(f"TheCamera:SetHeadingTarget({self.camera}) TheCamera:Snap() return true")
             self.camera = None
+        if self.tracing_place:
+            self.trace_place(False)
+
+    def trace_place(self, on: bool = True) -> None:
+        """Where the server has the character and where each client has it, into the timeline while they move
+        (`[dst-debugger] place: (x, z) on <boat or ->`). For a fault in which the two are apart. Off again
+        at the scenario's end. `DSTD_TRACE_PLACE=1 dst-debugger run ..` switches it on for a whole run."""
+        self.tracing_place = on
+        code = f"return dbg.trace_place({lua(on)})"
+        self.server(code)
+        for role in mods.client_roles(self.dbg):
+            self.dbg.eval(role, code, timeout=5)
 
     def spawn_row(self, prefab: str, count: int, spacing: float = 3, dx: float = 3, dz: float = 2,
                   **opts) -> list[dict]:
@@ -814,7 +908,7 @@ def flush_logs(dbg) -> None:
     """Everything the instances have logged so far, in the daemon's timeline when this returns. An instance
     sends its lines along with the result of a command (kernel.lua, flush), so one empty command each does
     it; until 2026-11-27 every reader of the timeline waited 0.9 s instead."""
-    for role in ["server"] + mods.client_roles(dbg):
+    for role in server_roles(dbg) + mods.client_roles(dbg):
         try:
             dbg.call(role, "return true", timeout=5)
         except DebuggerError:
@@ -1037,7 +1131,7 @@ SLOW_SECONDS = 3        # this many slow seconds in a run make its timings worth
 
 
 def pace_reset(dbg) -> None:
-    for role in ["server"] + mods.client_roles(dbg):
+    for role in server_roles(dbg) + mods.client_roles(dbg):
         try:
             dbg.call(role, "return dbg.pace_reset()", timeout=5)
         except DebuggerError:
@@ -1049,7 +1143,7 @@ def pace_verdict(dbg, t) -> tuple[list[str], str | None]:
     A server under 30 frames a second handles the clients' RPCs late (one client tick per frame); a client
     under 20 ticks a second is a throttled window. Either makes the run measure the rig."""
     lines, void = [], None
-    for role in ["server"] + mods.client_roles(dbg):
+    for role in server_roles(dbg) + mods.client_roles(dbg):
         try:
             pace = dbg.call(role, "return dbg.pace_report()", timeout=5)[0]
         except (DebuggerError, IndexError):
@@ -1096,15 +1190,55 @@ def run_one(dbg, name: str, module, predict: bool | None, net: str | None, args)
             state = (status["sessions"].get(role) or {}).get("state", {})
             if state.get("phase") == "error" or state.get("stuck_on_crash"):
                 raise DebuggerError(f"the {role} is on the game's error screen (`dst-debugger {role} restart`)")
+        if net == HOST_NET:
+            if not status.get("hosting") or not status["joined"]:
+                raise DebuggerError("the client does not host its world (run `dst-debugger up --host`)")
+            if int(getattr(module, "CLIENTS", 1)) > 1:
+                raise Skip("needs more than one client")
+            if getattr(module, "SERVER_MODS", None):
+                raise Skip("needs server mods")
+            if getattr(module, "HOST", True) is False:
+                raise Skip("not for a hosting client")       # `HOST = False` in a scenario: it is about the link
+        if status.get("shard") == "caves" and getattr(module, "CAVES", True) is not True:
+            # `CAVES = "<what it needs that is not there>"` in a scenario: the sea, birds, a hunt, the sky
+            raise Skip("not underground: " + str(getattr(module, "CAVES") or "needs the surface"))
+        if status.get("hosted") and not status.get("hosting"):
+            # a hosted world with caves: the game's own two servers, reached directly
+            if int(getattr(module, "CLIENTS", 1)) > 1:
+                raise Skip("needs more than one client")
+            if getattr(module, "SERVER_MODS", None):
+                raise Skip("needs server mods")
         if not status["joined"]:
             raise DebuggerError("the client is not in the rig world (run `dst-debugger up`)")
         # the keyboard must not decide what a click means: alt-tabbing away from
         # the game leaves Alt (force inspect) held as far as the game knows
         ensure_clients(dbg, int(getattr(module, "CLIENTS", 1)))
         park_spare_clients(dbg, int(getattr(module, "CLIENTS", 1)))
+        # A character that died between two scenarios is brought back by the keeper within seconds, and until
+        # then nothing can be asked of it: the first request of a scenario failed inside the game ("Left death
+        # state"). Wait for it to stand again.
+        standing = ("local p = dbg.player() return p ~= nil and not p:HasTag('playerghost') "
+                    "and (p.components.health == nil or not p.components.health:IsDead()) "
+                    "and (p.sg == nil or p.sg:HasStateTag('idle') or p.sg:HasStateTag('moving'))")
+        deadline = time.time() + 40
+        while time.time() < deadline:
+            up = dbg.call("server", standing, timeout=5)
+            if not up or up[0] is not False:
+                break
+            time.sleep(0.5)
+        # A run that was stopped half way (killed, a rig fault) leaves the character its scenario had asked
+        # for: the next scenarios then all run as that one. (Every scenario of a whole pass ran as Woodie
+        # once, with his own axe in the pack.)
+        left = dbg.call("server", "local p = dbg.player() return p ~= nil and p.prefab or nil", timeout=5)
+        left = left[0] if left else None
+        if left not in (None, config.CFG["character"]):
+            t.become(config.CFG["character"])
+            t.character = None
         for role in mods.client_roles(dbg):
             dbg.eval(role, "return dbg.isolate_input(900)", timeout=5)
-        if net is not None:
+        if os.environ.get("DSTD_TRACE_PLACE"):
+            t.trace_place(True)
+        if net is not None and net != HOST_NET:
             set_net(dbg, net)
         if predict is not None:
             set_predict(dbg, predict)
@@ -1132,6 +1266,10 @@ def run_one(dbg, name: str, module, predict: bool | None, net: str | None, args)
         if crashed > 0 and not getattr(module, "EXPECT_CRASHES", False):
             state = dbg.session("client")["state"]
             raise Fail(f"the game raised its error screen {crashed}x during the run: {state.get('crash')}")
+    except Skip as exc:
+        result["ok"] = True
+        result["skipped"] = True
+        result["note"] = f"skipped: {exc}"
     except Fail as exc:
         result["ok"] = False
         result["note"] = str(exc)
@@ -1154,6 +1292,11 @@ def run_one(dbg, name: str, module, predict: bool | None, net: str | None, args)
             traceback.print_exc()
     result["seconds"] = time.time() - t0
     result["metrics"] = t.metrics
+    if result.get("skipped"):           # nothing ran: nothing to measure, end or report
+        result["seconds"] = 0.0
+        result["profile"] = profile_of(t, began, ended, busy)
+        result["profile"]["before"], result["profile"]["after"] = began - entered, 0.0
+        return result
     try:
         result["pace"], void = pace_verdict(dbg, t)
         if void and not result["note"].startswith("rig:"):
@@ -1196,7 +1339,7 @@ def print_table(results: list[dict]) -> None:
     for r in results:
         predict = "-" if r["predict"] is None else ("on" if r["predict"] else "off")
         metrics = " ".join(f"{k}={v}" for k, v in r["metrics"].items())
-        line = (f"{'PASS' if r['ok'] else 'FAIL'}  {r['scenario']:<14} predict={predict:<3} "
+        line = (f"{'SKIP' if r.get('skipped') else 'PASS' if r['ok'] else 'FAIL'}  {r['scenario']:<14} predict={predict:<3} "
                 f"net={r['net'] or '-':<6} {r['seconds']:6.1f}s  {metrics}")
         if r["note"]:
             line += f"  {r['note']}"
@@ -1257,9 +1400,22 @@ def register(sub, dbg) -> None:
                 return 2
         predicts = [None] if not args.predict else [value == "on" for value in args.predict.split(",")]
         nets = [None] if not args.net else args.net.split(",")
+        host = not args.dry and hosting(dbg)
+        if host:
+            if args.predict or args.net or args.mods:
+                print("host mode: the client is the server, so --predict, --net and --mods do not apply; "
+                      "every scenario runs once", flush=True)
+            predicts, nets, args.mods = [None], [HOST_NET], None
+        elif not args.dry and dbg.status().get("hosted"):
+            # a hosted world with caves: the client is a client (Lag Compensation applies), of servers on
+            # this machine that it reaches directly
+            if args.net or args.mods:
+                print("hosted world with caves: there is no link to shape and no server mods; --net and --mods "
+                      "do not apply", flush=True)
+            nets, args.mods = [None], None
         for net in nets:
             try:
-                net_mix(net or "off")
+                net_mix("off" if net in (None, HOST_NET) else net)
             except ValueError as error:
                 print(error, file=sys.stderr)
                 return 2
@@ -1281,6 +1437,9 @@ def register(sub, dbg) -> None:
         for name in names:
             own = getattr(load(available[name]), "SERVER_MODS", None)
             wants[name] = default_mods if own is None else dict(own)
+            if host:
+                wants[name] = None      # a hosted world runs what it runs (run_one skips what needs server mods)
+                continue
             # `SERVER_MODS_NOT = ("workshop-<id>",)`: runs with what the others run with, less these (a
             # scenario whose set-up one mod undoes)
             barred = getattr(load(available[name]), "SERVER_MODS_NOT", ())
@@ -1371,9 +1530,9 @@ def register(sub, dbg) -> None:
                 log.close()
             for line in summary:
                 print(line, flush=True)
-            if args.net:
+            if args.net and not host:
                 rig.net_apply(before)
-            if args.predict:
+            if args.predict and not host:
                 try:
                     set_predict(dbg, True)
                 except DebuggerError:

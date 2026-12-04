@@ -65,10 +65,15 @@ def read_code(args) -> str:
 
 
 def role_of(text: str) -> str:
-    """server | s | client | c | client2 | c2 | 2 .. -> the role name."""
+    """server | s | master | m | caves | v | client | c | client2 | c2 | 2 .. -> the role name. "server" is
+    the shard the players are in; "master" and "caves" name one of the two whatever the players do."""
     text = str(text).strip().lower()
     if text in ("s", "server"):
         return "server"
+    if text in ("m", "master"):
+        return "master"
+    if text in ("v", "caves"):
+        return "caves"
     for prefix in ("client", "c", ""):
         rest = text[len(prefix):]
         if text.startswith(prefix) and (rest == "" and prefix or rest.isdigit()):
@@ -83,7 +88,7 @@ def index_of(role: str) -> int:
 
 
 def session_order(role: str) -> tuple:
-    return (0, 0) if role == "server" else (1, index_of(role))
+    return (0, ("server", "caves").index(role)) if role in ("server", "caves") else (1, index_of(role))
 
 
 # ---- commands ---------------------------------------------------------------
@@ -199,7 +204,8 @@ def session_line(role: str, session: dict | None) -> str:
 def cmd_status(args) -> int:
     versions = rig.versions()
     say(f"daemon  {'up' if dbg.alive() else 'DOWN'}   tmux session: {rig.SESSION}")
-    say(f"server  process: {'running' if rig.server_running() else 'stopped'}   build {versions['server']}")
+    say(f"server  process: {'running' if rig.server_running() else 'stopped'}"
+        + ("   caves: running" if rig.caves_running() else "") + f"   build {versions['server']}")
     pids = rig.client_pids()
     running = "running" if pids else "stopped"
     if len(pids) > 1:
@@ -217,9 +223,15 @@ def cmd_status(args) -> int:
     for role in sorted(roles, key=session_order):
         say(session_line(role, status["sessions"].get(role)))
     target = status["want"].get("connect")
-    say(f"joined  {'yes' if status['joined'] else 'no'}")
-    say(f"want    connect={target['ip'] + ':' + str(target['port']) if target else 'no'} "
-        f"character={status['want'].get('character')}")
+    host = status["want"].get("host")
+    say(f"joined  {'yes' if status['joined'] else 'no'}"
+        + (("   (host mode: the client is the server)" if status.get("hosting")
+            else "   (host mode with caves: two servers the game started, the client is their client)") if host else "")
+        + ("   (in the caves: `server` means the caves' shard, `master` the forest's)"
+           if status.get("shard") == "caves" else ""))
+    say(f"want    " + (f"host={host.get('name')!r}" if host
+                       else f"connect={target['ip'] + ':' + str(target['port']) if target else 'no'}")
+        + f" character={status['want'].get('character')}")
     if args.json:
         say(json.dumps(status, indent=1, ensure_ascii=False))
     return 0
@@ -328,14 +340,45 @@ def restart_relay() -> None:
         say(f"relay restarted: {role} reconnects")
 
 
-def wait_for(what: str, check, timeout: float, timer: Timer) -> bool:
+def wait_for(what: str, check, timeout: float, timer: Timer, refused=None) -> bool:
+    """`refused`: asked now and then; a text it returns is why this will not come true, and ends the wait."""
     deadline = time.time() + timeout
+    asked = 0.0
     while time.time() < deadline:
         if check():
             return True
+        if refused is not None and time.time() - asked > 2:
+            asked = time.time()
+            why = refused()
+            if why:
+                warn(f"!! {what}: {why} ({timer})")
+                return False
         time.sleep(0.25)
     warn(f"!! {what} not reached after {timeout:.0f}s ({timer})")
     return False
+
+
+def host_refusal(since: int):
+    """What the game answered a hosting attempt with, when it was a dialog instead of a world (the daemon
+    reads such a dialog into the timeline and closes it; after that nothing more happens, and the wait used to
+    run its eight minutes out). Seen: a client the game had logged in offline ("Account Failed: E_INVALID_TOKEN"
+    in its log, after many hours up) cannot go back into a world that was made online."""
+    def look():
+        rows = dbg.logs(since=since, grep=r"\[dst-debugger\] (hosting slot|dismissed dialog: )", role="client")["lines"]
+        texts = [row[-1] if isinstance(row, (list, tuple)) else str(row) for row in rows]
+        hosting = max((i for i, text in enumerate(texts) if "hosting slot" in text), default=None)
+        if hosting is None:
+            return None
+        for text in texts[hosting + 1:]:
+            if "dismissed dialog: " in text:
+                said = text.split("dismissed dialog: ", 1)[1]
+                hint = ""
+                if dbg.client("return TheNet:IsOnlineMode()") is False:
+                    hint = (" The game client is offline (its log says why, often `Account Failed: E_INVALID_TOKEN` "
+                            "after many hours up): `dst-debugger client restart`, then again.")
+                return f"the game answered with a dialog, not a world: {said!r}.{hint}"
+        return None
+    return look
 
 
 def on_world() -> dict:
@@ -373,10 +416,142 @@ def target() -> dict:
     return {"ip": CFG["ns_ip"], "port": CFG["expose_port"], "per_client": True}
 
 
+def hosting() -> bool:
+    """The rig is in host mode: the first client hosts its own world and is the server too."""
+    return bool(dbg.alive() and dbg.status().get("hosting"))
+
+
+def leave_unsaved(why: str) -> int:
+    dbg.want(connect=None, host=None, shard=None)
+    dbg.eval("client", "DoRestart(false) return true", timeout=5)      # out, and without saving
+    warn(f"✗ host mode touched what is not its own: {why}. The client left without saving. "
+         f"Look at those slots before hosting again.")
+    return 1
+
+
+def up_host(args, timer: Timer) -> int:
+    """Host mode: no dedicated server of the rig's and no shaped link. The first client hosts a world as a
+    player does from "Host Game". Without caves it is the server itself. With caves (`--caves`) the game
+    starts two servers for the world and the client joins them: it is a client there, the rig's kernel
+    runs in those two servers as well, and the character is taken down into the caves."""
+    if not config.CLIENT_DIR.is_dir():
+        warn(f"✗ the game is not at {config.CLIENT_DIR}: name its library as steam_library in debugger.toml")
+        return 1
+    if rig.shard_pids():
+        warn("✗ the rig's dedicated server is running: `dstd down` first")
+        return 1
+    if rig.daemon_start(dbg):
+        say(f"daemon up ({timer})")
+    for index in sorted(rig.client_pids()):
+        if index > 1:               # a hosted world has no relay for further clients to come through
+            rig.client_stop(index)
+            dbg.forget(f"client{index}")
+            say(f"client{index}: stopped")
+    caves = bool(getattr(args, "caves", False))
+    name = CFG["host_world"] + (" caves" if caves else "")
+    several = rig.host_slots(name)
+    if len(several) > 1:
+        warn(f"✗ {len(several)} save slots are named {name!r} ({', '.join(folder.name for folder in several)}): "
+             f"there is to be one. Remove the spare ones first.")
+        return 1
+    marks = rig.save_slot_marks()       # the player's own worlds, to see afterwards that none was touched
+    refused = host_refusal(dbg.logs(tail=1)["last"])
+    # An attempt before that the game answered with a dialog has left its two screens up (the list of worlds
+    # and the one that starts a world), and with them up nothing is asked of the game again. Back to the menu,
+    # as "Back" twice does; nothing was started and nothing is written.
+    try:
+        left = dbg.client("""
+            if rawget(_G, "TheWorld") ~= nil or not IsInFrontEnd() then return 0 end
+            local popped = 0
+            for _ = 1, 3 do
+                local name = TheFrontEnd:GetActiveScreen() and TheFrontEnd:GetActiveScreen().name
+                if name ~= "ServerCreationScreen" and name ~= "ServerSlotScreen" then break end
+                TheFrontEnd:PopScreen()
+                popped = popped + 1
+            end
+            return popped""")
+        if left:
+            say(f"the menu had {left} screen(s) of an earlier hosting attempt up: closed")
+    except (DebuggerError, DaemonDown):
+        pass
+    if caves:
+        for line in rig.host_stubs(name):
+            say("install:", line)
+    dbg.want(connect=None, shard="caves" if caves else None, host={"name": name, "caves": caves},
+             character=args.character or CFG["character"], on_world=on_world())
+    if rig.client_start():
+        say("game client launching through Steam ...")
+    say("the client will host its own world (a new one is generated the first time)"
+        + (", with caves: the game starts two servers for it" if caves else ""))
+    if not caves:
+        # the first time includes generating the world
+        if not wait_for("client hosting its world", lambda: dbg.status()["joined"] and dbg.session("client")["ready"],
+                        args.timeout + 300, timer, refused):
+            if refused():
+                dbg.want(host=None)     # not asked again and again: the answer will be the same
+            session = dbg.session("client")
+            warn("   client: " + (session_line("client", session)))
+            warn("   look at: dstd logs --grep 'cannot host|auto-host'   and   dstd shot")
+            return 1
+        slot = dbg.client("return ShardGameIndex:GetSlot()")
+        loaded = dbg.client("return ShardGameIndex:GetServerData().name")
+        touched = rig.changed_save_slots(marks, slot if isinstance(slot, int) else None)
+        if loaded != name or touched:
+            return leave_unsaved(f"the world loaded is {loaded!r} in slot {slot}"
+                                 + ("; changed settings files: " + ", ".join(touched) if touched else ""))
+        say(f"client is hosting slot {slot} ({timer}); no other save slot was touched")
+        return 0
+
+    def in_world() -> bool:
+        session = dbg.session("client")
+        state = session["state"] if session and session["alive"] else {}
+        return bool(session and session["ready"] and state.get("phase") == "world" and not state.get("mastersim"))
+
+    def servers_ready() -> bool:
+        return all(dbg.phase(role) == "world" and dbg.session(role)["ready"] for role in ("server", "caves"))
+
+    for attempt in (1, 2):
+        # the first time includes generating two worlds
+        if not wait_for("client in the world it hosts", in_world, args.timeout + 600, timer, refused):
+            if refused():
+                dbg.want(host=None)
+            warn("   client: " + (session_line("client", dbg.session("client"))))
+            warn("   look at: dstd logs --grep 'cannot host|auto-host'   and   dstd shot")
+            return 1
+        loaded = dbg.client("return TheNet:GetServerName()")
+        folder = rig.host_slot(name)
+        slot = int(folder.name.split("_")[1]) if folder is not None else None
+        touched = rig.changed_save_slots(marks, slot)
+        if loaded != name or folder is None or touched:
+            return leave_unsaved(f"the world joined is {loaded!r}, the slot named {name!r} is "
+                                 f"{folder.name if folder else 'not there'}"
+                                 + ("; changed settings files: " + ", ".join(touched) if touched else ""))
+        if wait_for("the two servers of the hosted world", servers_ready, 45, timer):
+            break
+        if attempt == 2:
+            warn("✗ the servers the game started for the hosted world did not load the rig's kernel "
+                 f"(customcommands.lua in {folder.name}/Master and /Caves)")
+            return 1
+        # a world made just now: its folders did not exist when the kernel's stubs were to be written
+        for line in rig.host_stubs(name):
+            say("install:", line)
+        say("the hosted world's servers run without the rig's kernel: leaving and hosting it again ...")
+        dbg.call("client", "return dbg.leave()", timeout=5)
+        wait_for("client back at the menu", lambda: dbg.phase("client") == "frontend", 60, timer)
+    if not wait_for("client in the caves", lambda: dbg.status()["joined"] and dbg.session("client")["ready"],
+                    args.timeout + 120, timer):
+        warn("   client: " + (session_line("client", dbg.session("client"))))
+        return 1
+    say(f"client is in the caves of the world it hosts, slot {slot} ({timer}); no other save slot was touched")
+    return 0
+
+
 def cmd_up(args) -> int:
     timer = Timer()
     for line in rig.install():
         say("install:", line)
+    if getattr(args, "host", False):
+        return up_host(args, timer)
     versions = rig.versions()
     for name, root, app in (("game", config.CLIENT_DIR, config.GAME_APP),
                             ("dedicated server", config.SERVER_DIR, config.SERVER_APP)):
@@ -405,10 +580,21 @@ def cmd_up(args) -> int:
         warn(f"   look at: tmux attach -t {rig.SESSION}   or   {config.server_log()}")
         return 1
     say(f"server ready ({timer})")
+    caves = bool(getattr(args, "caves", False))
+    if caves:
+        if not rig.caves_running():
+            rig.caves_start()
+            say("caves starting (their world is generated the first time) ...")
+        if not wait_for("caves world", lambda: dbg.phase("caves") == "world" and dbg.session("caves")["ready"],
+                        args.timeout + 300, timer):
+            warn(f"   look at: tmux attach -t {rig.SESSION}   or   {config.caves_log()}")
+            return 1
+        say(f"caves ready ({timer})")
     if args.no_client:
-        dbg.want(connect=None)
+        dbg.want(connect=None, host=None, shard="caves" if caves else None)
         return 0
-    dbg.want(connect=target(), character=args.character or CFG["character"], on_world=on_world())
+    dbg.want(connect=target(), host=None, shard="caves" if caves else None,
+             character=args.character or CFG["character"], on_world=on_world())
     if rig.client_start():
         say("game client launching through Steam ...")
     if not wait_for("client in world", lambda: dbg.status()["joined"] and dbg.session("client")["ready"],
@@ -416,7 +602,7 @@ def cmd_up(args) -> int:
         session = dbg.session("client")
         warn("   client: " + (session_line("client", session)))
         return 1
-    say(f"client in world ({timer})")
+    say(f"client in {'the caves' if caves else 'world'} ({timer})")
     if getattr(args, "clients", 0) > 1:
         args.count, args.no_mods = args.clients, False
         return cmd_clients(args)
@@ -431,9 +617,22 @@ def cmd_down(args) -> int:
             say(f"client{index}: stopped")
     rig.layout()                    # the first client gets its own window size back
     if dbg.alive():
-        dbg.want(connect=None)
+        status = dbg.status()
+        hosted = bool(status.get("hosting"))
+        if status.get("hosted") and not hosted and not args.nosave:
+            # a hosted world with caves: its two servers save (the master tells the caves), then the
+            # client leaves and the game stops them
+            try:
+                dbg.call("master", "TheWorld:PushEvent('ms_save') return true", timeout=10)
+                time.sleep(3.0)
+                say("hosted world: saved")
+            except DebuggerError as error:
+                warn(f"hosted world: not saved ({error})")
+        dbg.want(connect=None, host=None, shard=None)
         if rig.client_running() and not args.keep_world:
-            result = dbg.eval("client", "if InGamePlay() then DoRestart(false) return 'left' end return 'menu'", timeout=5)
+            # a hosting client is the server: leaving saves its world unless told otherwise
+            save = "true" if hosted and not args.nosave else "false"
+            result = dbg.eval("client", f"if InGamePlay() then DoRestart({save}) return 'left' end return 'menu'", timeout=5)
             say("client:", (result.get("values") or [result.get("error")])[0])
             time.sleep(1.0)
     if args.quit_client:
@@ -452,7 +651,7 @@ def cmd_down(args) -> int:
 
 
 def cmd_connect(args) -> int:
-    dbg.want(connect=target(), character=args.character or CFG["character"])
+    dbg.want(connect=target(), host=None, character=args.character or CFG["character"])
     say(f"clients will connect to {CFG['ns_ip']}:{CFG['expose_port']} (client2 to {rig.client_ip(2)}, ..)")
     return 0
 
@@ -469,6 +668,9 @@ def cmd_kernel(args) -> int:
         session = dbg.session(role)
         if not session or not session["alive"]:
             say(f"{role:7} not connected")
+            continue
+        if session.get("hosted"):
+            say(f"{role:7} is the hosting client")
             continue
         result = dbg.eval(role, rig.kernel_loader(role), timeout=5)
         say(f"{role:7} " + str((result.get("values") or [result.get("error")])[0]))
@@ -498,6 +700,8 @@ def cmd_prelude(args) -> int:
 
 def cmd_server(args) -> int:
     if args.action == "restart":
+        # (with the caves when the players were down there)
+        args.caves = bool(dbg.alive() and dbg.status().get("shard") == "caves")
         say(rig.server_stop(dbg, save=not args.nosave))
         # the client's world is gone: send it to the menu now, so it is ready
         # to connect when the server is, instead of sitting on "disconnected"
@@ -517,6 +721,7 @@ def cmd_server(args) -> int:
     elif args.action == "kill":
         rig.server_kill()
         dbg.forget("server")
+        dbg.forget("caves")
     elif args.action == "send":
         rig.server_send(" ".join(args.text))
     elif args.action == "log":
@@ -690,6 +895,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("profile", nargs="*", help="network profile or <delay> [jitter] [loss], per client as in `net` "
                                               "(default: as it was last time)")
     p.add_argument("--no-client", action="store_true", help="do not launch or connect the game client")
+    p.add_argument("--caves", action="store_true",
+                   help="with the caves: a second shard is started and the players are taken down there "
+                        "(`up` without it brings them back to the forest)")
+    p.add_argument("--host", action="store_true",
+                   help="host mode: no dedicated server; the client hosts a world of its own (with --caves: one with caves) "
+                        "and is the server itself")
     p.add_argument("--character", help="character to pick in the lobby")
     p.add_argument("--clients", type=int, default=0, help="how many game clients to run (default 1)")
     p.add_argument("--timeout", type=float, default=180)

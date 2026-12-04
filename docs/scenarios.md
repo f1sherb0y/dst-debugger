@@ -39,6 +39,8 @@ FAIL  chop           predict=off net=poor     62.1s  timed out after 60.0s waiti
 | `CLIENTS = 2` | 所需客户端数量 |
 | `SERVER_MODS = {...}`、`SERVER_MODS_NOT = (...)` | 服务器模组配置（见[多客户端与联调](multiplayer.md)） |
 | `EXPECT_CRASHES = True` | 允许本次运行出现预期内的 Lua 报错 |
+| `HOST = False` | [主机模式](host.md)下跳过该场景（结果为 `SKIP`） |
+| `CAVES = "<需要什么>"` | 在[洞穴](caves.md)里跳过该场景并给出原因（海、鸟、天空） |
 
 ## 助手方法
 
@@ -56,6 +58,9 @@ FAIL  chop           predict=off net=poor     62.1s  timed out after 60.0s waiti
 | `t.mark(name)`、`t.lines(mark, grep=, role=)` | 标记时间线并查询标记之后的日志 `(epoch_ms, tag, text)` |
 | `t.shot(label)` | 立即截图并随报告保存（不会导致场景失败） |
 | `t.refusals(reset=False)` | 返回服务器拒绝的动作计数（按动作 ID 分组） |
+| `t.point(x, z, entity=None)`、`t.point()` | 虚拟鼠标：让游戏认为鼠标指在世界坐标 `(x, z)`（及实体 `entity`）上；无参数时取消 |
+| `t.press(control, down=None, hold=0.1)` | 按下并松开一个游戏控制键（如 `"CONTROL_SECONDARY"`），走游戏真实的输入路径；`down=True/False` 只按下 / 只松开 |
+| `t.click(control, count=1, gap=0.15)` | 在游戏内计时的一次点击；`count=2` 即双击 |
 
 ### 场景搭建
 
@@ -80,7 +85,10 @@ FAIL  chop           predict=off net=poor     62.1s  timed out after 60.0s waiti
 
 编写约束：
 - 避免将目标生成在穿过角色的直线上，以免角色直走撞障卡死（`spawn_row` 默认 `dz=2`）。
-- 场景运行期间客户端键盘输入会被隔离，不会干扰点击语义。
+- `t.trace_place()` 在角色移动时把“服务器认为角色在哪”和“每个客户端看到角色在哪”都写进时间线（`[dst-debugger] place: (x, z) on <船或 ->`，脚下没有地面时带 `over water`），用于排查两边位置不一致的问题（一方没有跳、客户端画面落后几秒）。场景结束时自动关闭；`DSTD_TRACE_PLACE=1 dst-debugger run ..` 可不改场景、对整轮运行打开。
+- 每个场景开始前，运行器会等刚死亡的角色重新站起来（守护逻辑几秒内复活它）；被中断的运行若留下了别的角色（`t.become`），会先换回配置里的角色。
+- 场景运行期间客户端键盘输入会被隔离，不会干扰点击语义。需要“按住某键”时写 `dbg.virtual_input[<键或控制>] = true`。
+- 虚拟鼠标只回答游戏 Lua 层对鼠标的询问（`TheInput:GetWorldPosition`、`GetWorldEntityUnderMouse` 等）；直接读窗口鼠标的代码（`TheSim:GetPosition`）看到的仍是真实鼠标，所以屏幕拖框仍需用模组自己的入口来模拟。
 
 ## 模组自定义助手
 

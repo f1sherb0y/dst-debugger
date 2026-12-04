@@ -86,6 +86,8 @@ def run(t):
 | [日志与观察](docs/observing.md) | 截图、时间线、服务器控制台、报错恢复 |
 | [网络模拟](docs/network.md) | 网络档位、单客户端链路、画面滞后检测 |
 | [多客户端与联调](docs/multiplayer.md) | 多开测试、与其他服务器模组联调 |
+| [主机模式](docs/host.md) | 不用专用服务器：客户端自己开世界，测试“自己开房” |
+| [洞穴](docs/caves.md) | 第二个分片：场景在地下运行 |
 | [场景编写](docs/scenarios.md) | 场景写法、助手方法、长时间运行 |
 | [世界干预说明](docs/world.md) | 自动复活、清怪等少数非原版行为 |
 | [工作原理](docs/internals.md) | 架构、目录结构、引擎特性 |

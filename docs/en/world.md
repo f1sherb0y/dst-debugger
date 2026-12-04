@@ -2,7 +2,7 @@
 
 [中文](../world.md)
 
-The rig preserves vanilla gameplay rules (night, hunger, freezing, death all apply); scenarios only set initial state. The six overrides below are the only exceptions, preventing idle characters or long runs from being disrupted. Every action is logged.
+The rig preserves vanilla gameplay rules (night, hunger, freezing, death all apply); scenarios only set initial state. The seven overrides below are the only exceptions, preventing idle characters or long runs from being disrupted. Every action is logged.
 
 | Override | Behavior | Reason |
 |---|---|---|
@@ -12,6 +12,7 @@ The rig preserves vanilla gameplay rules (night, hunger, freezing, death all app
 | **Arena reset (`t.arena()`)** | Resets inventory, vitals, and buffered unplaced structures | Ensures a clean baseline for each scenario |
 | **Season & weather** | Resets calendar to autumn and stops rain on every `t.arena()` | Long sessions cycle seasons, causing freezing or fast-burning fires |
 | **Idle characters** | Moves unused clients 50–90 units from home | A second nearby player keeps birds from landing |
+| **Light underground** | `t.arena()` in the [caves](caves.md) puts a light of radius 40 over home, on the server and on each client | The caves are always dark: without it every scenario would be a scenario about the dark (`t.light(False)` takes it away) |
 
 Logged only, never altered:
 - Health loss and cause: `[dst-debugger] hurt: wilson lost 9.33 health to ..`

@@ -48,6 +48,7 @@ dbg.virtual_input = dbg.virtual_input or {}
 function dbg.isolate_input(seconds)
     dbg.input_isolated_until = seconds and seconds > 0 and os.time() + seconds or nil
     dbg.virtual_input = {}
+    dbg.virtual_mouse = nil
     return dbg.input_isolated_until ~= nil
 end
 local function isolated()
@@ -74,6 +75,97 @@ dbg.hook(Input, "IsKeyDown", "isolate.IsKeyDown", function(orig)
     end
 end)
 
+-- A mouse for scenarios: where it points in the world, and what it is over.
+-- While input is isolated and a point is set, the game's own questions about
+-- the mouse (Input:GetWorldPosition and its kin) are answered from here, so a
+-- press sent with dbg.press goes where a player's click at that spot would:
+-- through the game's action picker, placers and every mod hooked into them.
+-- (What reads the window's mouse directly, TheSim:GetPosition, still sees the
+-- real one.) dbg.point() takes it away again; so does dbg.isolate_input.
+function dbg.point(x, z, id)
+    if x == nil then
+        dbg.virtual_mouse = nil
+        return false
+    end
+    dbg.virtual_mouse = { x = x, z = z, id = id }
+    return true
+end
+local function pointed()
+    return isolated() and dbg.virtual_mouse or nil
+end
+local function pointed_entity(mouse)
+    local ent = mouse.id ~= nil and dbg.by_id(mouse.id) or nil
+    return ent ~= nil and ent:IsValid() and ent or nil
+end
+dbg.hook(Input, "GetWorldPosition", "point.GetWorldPosition", function(orig)
+    return function(self, ...)
+        local mouse = pointed()
+        if mouse ~= nil then return Vector3(mouse.x, 0, mouse.z) end
+        return orig(self, ...)
+    end
+end)
+dbg.hook(Input, "GetWorldXZWithHeight", "point.GetWorldXZWithHeight", function(orig)
+    return function(self, ...)
+        local mouse = pointed()
+        if mouse ~= nil then return mouse.x, mouse.z end
+        return orig(self, ...)
+    end
+end)
+dbg.hook(Input, "GetScreenPosition", "point.GetScreenPosition", function(orig)
+    return function(self, ...)
+        local mouse = pointed()
+        if mouse ~= nil then
+            local x, y = TheSim:GetScreenPos(mouse.x, 0, mouse.z)
+            return Vector3(x, y, 0)
+        end
+        return orig(self, ...)
+    end
+end)
+dbg.hook(Input, "GetWorldEntityUnderMouse", "point.GetWorldEntityUnderMouse", function(orig)
+    return function(self, ...)
+        local mouse = pointed()
+        if mouse ~= nil then return pointed_entity(mouse) end
+        return orig(self, ...)
+    end
+end)
+dbg.hook(Input, "GetHUDEntityUnderMouse", "point.GetHUDEntityUnderMouse", function(orig)
+    return function(self, ...)
+        if pointed() ~= nil then return nil end
+        return orig(self, ...)
+    end
+end)
+dbg.hook(Input, "GetAllEntitiesUnderMouse", "point.GetAllEntitiesUnderMouse", function(orig)
+    return function(self, ...)
+        local mouse = pointed()
+        if mouse ~= nil then return { pointed_entity(mouse) } end
+        return orig(self, ...)
+    end
+end)
+
+-- A control pressed (down = true) or let go, the way the game hears it from
+-- the keyboard and the mouse: Input:OnControl, which hands it to the screens,
+-- the HUD, the player's controller and whatever a mod has put in between.
+-- While isolated the control also reads as held until it is let go.
+function dbg.press(control, down)
+    down = down ~= false
+    if isolated() then dbg.virtual_input[control] = down or nil end
+    TheInput:OnControl(control, down, down and 1 or 0)
+    return true
+end
+
+-- A click of a control: pressed, and let go two frames later, timed inside
+-- the game. `count` clicks `gap` seconds apart are a double click (an eval
+-- takes about 0.2 s to get here: two of them are too far apart to be one).
+function dbg.click(control, count, gap)
+    count, gap = count or 1, gap or 0.15
+    for i = 1, count do
+        local at = (i - 1) * gap
+        TheGlobalInstance:DoTaskInTime(at, function() dbg.press(control, true) end)
+        TheGlobalInstance:DoTaskInTime(at + 2 * FRAMES, function() dbg.press(control, false) end)
+    end
+    return true
+end
+
 function dbg.state()
     local world = rawget(_G, "TheWorld")
     local player = rawget(_G, "ThePlayer")
@@ -88,8 +180,18 @@ function dbg.state()
         state.prefab = player.prefab
         state.session = TheNet:GetSessionIdentifier()
         state.userid = TheNet:GetUserID()
+        state.cave = world ~= nil and world:HasTag("cave") or nil
+        if state.mastersim then
+            -- hosting: this instance is the server as well (see dbg.host_world)
+            state.players = AllPlayers ~= nil and #AllPlayers or 0
+            state.paused = TheNet:IsServerPaused()
+        end
     elseif world ~= nil then
         state.phase = state.screen == "LobbyScreen" and "lobby" or "loading"
+    elseif not IsInFrontEnd() then
+        -- on the way into a world this client hosts: the Lua state that
+        -- generates or loads it has no world yet and is not the menu either
+        state.phase = "loading"
     else
         state.phase = "frontend"
     end
@@ -144,6 +246,142 @@ end
 function dbg.connect(ip, port)
     if InGamePlay() then return false, "already in a world" end
     return c_connect(ip, port)
+end
+
+-- (Changing shard through the rig's relay is the kernel's: dbg.relay, kernel.lua.)
+-- A hook left by an earlier prelude is taken out again.
+if dbg.real_migrate ~= nil and dbg.migrate_hook == nil then
+    MigrateToServer = dbg.real_migrate
+    dbg.real_migrate = nil
+end
+
+-- A light of the rig's own over a place (the arena in the caves, where it is
+-- always dark): seen by this client only, like the one the server makes for
+-- itself (prelude_server.lua, dbg.light). One at a time; nil takes it away.
+function dbg.light(x, z, radius)
+    if dbg.light_entity ~= nil and dbg.light_entity:IsValid() then dbg.light_entity:Remove() end
+    dbg.light_entity = nil
+    if x == nil then return true end
+    dbg.light_entity = dbg.make_light(x, z, radius)
+    return true
+end
+
+-- Host a world of the client's own, without caves: the client is then the
+-- server too. The world is the save slot whose server name is `name`; when
+-- there is none, a new one is made with the game's defaults in the next free
+-- slot. It goes through the game's own "Host Game" screen, so whatever that
+-- screen does for a player is done here. No other slot is touched.
+--
+-- What it must never do is take a player's world for an empty slot. The save
+-- index knows the slots only in the menu's own Lua state (ShardSaveIndex:Load):
+-- in the state that generates a world it is empty, every slot looks free
+-- there, and "a new world in the first free slot" then rewrites the settings
+-- of slot 1. That happened once. So: only from the main menu, only with a
+-- valid index, and a slot counts as free when the game's own list of save
+-- folders, asked for at this moment, does not have it.
+-- `dry`: only say which slot it would be (slot, new or not), touch nothing.
+-- `caves`: a world with caves. The game then starts two servers of its own
+-- (the forest's and the caves') and this client joins them as any player
+-- would: it is a client there, not the server. Such a world has a name of its
+-- own (the daemon's), so the world without caves is never mistaken for it.
+local HOST_RECORD = "dst_debugger_host_slots"     -- "<slot>=<name>" a line: the worlds made here
+function dbg.host_world(name, dry, caves)
+    caves = caves and true or false
+    if InGamePlay() or rawget(_G, "TheWorld") ~= nil then return false, "already in a world" end
+    if not IsInFrontEnd() then return false, "not in the menu (a world is being loaded)" end
+    local at_menu = false
+    for _, screen in ipairs(TheFrontEnd.screenstack) do
+        if screen.name == "MultiplayerMainScreen" then at_menu = true end
+    end
+    if not at_menu then return false, "the main menu is not up yet" end
+    -- A world is being started already: the screens that do it are up, or the
+    -- game's "launching server" popup. With caves the client waits on the menu
+    -- under that popup for half a minute while the game's two servers start,
+    -- and to an automation that is "still on the menu". Asked again there, this
+    -- function made another new world every time and the game stopped the
+    -- servers of the one before: 37 worlds in a quarter of an hour, once.
+    for _, screen in ipairs(TheFrontEnd.screenstack) do
+        if screen.name == "ServerCreationScreen" or screen.name == "ServerSlotScreen"
+          or screen.name == "LaunchingServerPopup" then
+            return false, "a world is being started already (" .. screen.name .. ")"
+        end
+    end
+    local index = rawget(_G, "ShardSaveGameIndex")
+    if index == nil or index.invalid then return false, "the save index is not loaded" end
+    local folders = TheSim:GetSaveFiles()
+    if type(folders) ~= "table" then return false, "the game did not list its save folders" end
+    if not Profile:SawNewHostPicker() then
+        -- the game asks a first-time host how they mean to play, and remembers
+        -- the answer in the player's profile: that is theirs to give
+        return false, "this player has never hosted a world: host one by hand once"
+    end
+    local slot, made = nil, false
+    for _, candidate in ipairs(index:GetValidSlots()) do
+        local data = index:GetSlotServerData(candidate)
+        if data ~= nil and data.name == name then slot = candidate break end
+    end
+    if slot == nil then
+        -- Never a second world of this name. A slot this function made for it
+        -- before and that the game does not list (its world was never
+        -- finished) is a folder for a person to look at, not a reason to make
+        -- another.
+        local record = ""
+        TheSim:GetPersistentString(HOST_RECORD, function(ok, text) if ok and text then record = text end end)
+        for line in string.gmatch(record, "[^\n]+") do
+            local number, made_for = string.match(line, "^(%d+)=(.*)$")
+            if made_for == name and folders[tonumber(number)] ~= nil then
+                return false, "slot " .. number .. " was made for this name before and is not a world the game lists"
+            end
+        end
+        slot, made = 1, true
+        while folders[slot] ~= nil or index.slots[slot] ~= nil do slot = slot + 1 end
+        if not index:IsSlotEmpty(slot) then return false, "slot " .. slot .. " is not empty after all" end
+        if not dry then
+            TheSim:SetPersistentString(HOST_RECORD, record .. tostring(slot) .. "=" .. name .. "\n", false)
+        end
+    elseif (index:IsSlotMultiLevel(slot) and true or false) ~= caves then
+        return false, "the slot named " .. tostring(name) .. (caves and " has no caves" or " has caves: its server is not this client")
+    end
+    if dry then return true, slot, made end
+    if made then
+        -- A new slot takes the server mods that are switched on at the moment
+        -- (those of the world hosted last). The rig's world has none; every
+        -- slot keeps its own list, so the player's worlds get theirs back when
+        -- they are opened.
+        for _, modname in ipairs(ModManager:GetEnabledServerModNames()) do
+            KnownModIndex:Disable(modname)
+        end
+    end
+    -- the way a player gets there: the list of worlds, then "Host Game" for
+    -- one of them (the second screen asks the first about the slot)
+    local ServerSlotScreen = require("screens/redux/serverslotscreen")
+    local ServerCreationScreen = require("screens/redux/servercreationscreen")
+    local worlds = ServerSlotScreen(TheFrontEnd:GetActiveScreen())
+    TheFrontEnd:PushScreen(worlds)
+    local screen = ServerCreationScreen(worlds, slot)
+    if made then
+        screen:OnNewGamePresetPicked("SURVIVAL_TOGETHER")
+        -- caves or none as asked, whatever the player's own worlds start with
+        for index = 2, #screen.world_tabs do
+            if caves and index == 2 then
+                screen:SetSecondaryLevel(true)      -- what the "Add Caves" button does
+            else
+                screen.world_tabs[index]:RemoveMultiLevel()
+            end
+        end
+    end
+    TheFrontEnd:PushScreen(screen)
+    local tab = screen.server_settings_tab
+    if made then
+        tab.server_name.textbox:SetString(name)
+        tab.privacy_type.buttons:SetSelected(PRIVACY_TYPE.LOCAL)
+        tab.max_players.spinner:SetSelected(1)
+    end
+    dbg.log("[dst-debugger] hosting slot " .. tostring(slot) .. (made and " (new world)" or "") .. (caves and ", with caves" or ""))
+    -- the three warnings (offline, mods switched off, mods out of date) are
+    -- for a player to read; the rig has nobody to read them
+    screen:Create(true, true, true)
+    return true, slot, made
 end
 
 function dbg.leave()

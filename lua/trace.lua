@@ -12,7 +12,7 @@
 local dbg = dbg
 dbg.trace = dbg.trace or { on = true, walk = false, sg = true }
 local T = dbg.trace
-local SERVER = dbg.role == "server"
+local SERVER = dbg.role == "server" or dbg.role == "caves"   -- (the caves are a shard of their own)
 
 -- With several players on the server every line says whose it is: the tag of
 -- that player's client in the timeline (C, C2, ..) when the daemon has told us

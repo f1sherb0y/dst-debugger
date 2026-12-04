@@ -190,9 +190,12 @@ def client_boot(dbg) -> str | None:
 def world_reload(dbg, save: bool) -> tuple[bool, str]:
     boot = client_boots(dbg)
     if save:
-        dbg.call("server", "TheWorld:PushEvent('ms_save') return true", timeout=10)
+        dbg.call("master", "TheWorld:PushEvent('ms_save') return true", timeout=10)
         time.sleep(1.0)
-    dbg.call("server", "TheNet:SendWorldRollbackRequestToServer(0) return true", timeout=10)
+    # (a hosting client is the server and has nobody to send the request to: it loads its slot again)
+    # (the master's to ask, also with the players in the caves: it saves and rolls back every shard)
+    dbg.call("master", "if TheNet:IsDedicated() then TheNet:SendWorldRollbackRequestToServer(0) else c_reset() end "
+                       "return true", timeout=10)
     if not wait_joined(dbg, boot, 120):
         return False, "not every client came back within 120s"
     return True, f"world reloaded ({len(boot)} client(s) back)"
@@ -321,7 +324,7 @@ def register(sub, dbg) -> None:
             return 0
 
     def cmd_save(args) -> int:
-        dbg.call("server", "TheWorld:PushEvent('ms_save') return true", timeout=10)
+        dbg.call("master", "TheWorld:PushEvent('ms_save') return true", timeout=10)
         print("save requested")
         return 0
 

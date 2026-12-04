@@ -39,6 +39,8 @@ On failure, the runner prints the most frequent suspects (discarded clicks, drop
 | `CLIENTS = 2` | Number of clients required |
 | `SERVER_MODS = {...}`, `SERVER_MODS_NOT = (...)` | Server mods (see [Multiplayer & Server Mods](multiplayer.md)) |
 | `EXPECT_CRASHES = True` | Expect Lua errors during the run |
+| `HOST = False` | Skip this scenario in [host mode](host.md) (the result reads `SKIP`) |
+| `CAVES = "<what it needs>"` | Skip this scenario [underground](caves.md), with that reason (the sea, birds, the sky) |
 
 ## Helpers
 
@@ -56,6 +58,9 @@ On failure, the runner prints the most frequent suspects (discarded clicks, drop
 | `t.mark(name)`, `t.lines(mark, grep=, role=)` | Mark the timeline and query entries after it as `(epoch_ms, tag, text)` |
 | `t.shot(label)` | Save a screenshot with the run (never fails a run) |
 | `t.refusals(reset=False)` | Count server-refused actions grouped by action ID |
+| `t.point(x, z, entity=None)`, `t.point()` | Virtual mouse: the game is told the mouse is over the world point `(x, z)` (and over `entity`); without arguments it is taken away |
+| `t.press(control, down=None, hold=0.1)` | Press and release one of the game's controls (`"CONTROL_SECONDARY"`) along the game's real input path; `down=True/False` only presses / only releases |
+| `t.click(control, count=1, gap=0.15)` | One click timed inside the game; `count=2` is a double click |
 
 ### World setup
 
@@ -80,7 +85,10 @@ On failure, the runner prints the most frequent suspects (discarded clicks, drop
 
 Guidelines:
 - Avoid placing targets on a straight line through the player—walking head-on into an obstacle stalls (`spawn_row` defaults to `dz=2`).
-- Client keyboard input is isolated during runs so held keys cannot alter click semantics.
+- `t.trace_place()` writes where the server has the character and where each client has it into the timeline while they move (`[dst-debugger] place: (x, z) on <boat or ->`, with `over water` where there is no ground): for faults in which the two are apart (a hop one side did not make, a client picture seconds old). It ends with the scenario; `DSTD_TRACE_PLACE=1 dst-debugger run ..` switches it on for a whole run without touching a scenario.
+- Before each scenario the runner waits for a character that has just died to stand again (the keeper revives it within seconds), and puts the configured character back if an interrupted run left another one (`t.become`).
+- Client keyboard input is isolated during runs so held keys cannot alter click semantics. To hold a key, set `dbg.virtual_input[<key or control>] = true`.
+- The virtual mouse answers what the game's Lua asks about the mouse (`TheInput:GetWorldPosition`, `GetWorldEntityUnderMouse` and their kin); code that reads the window's mouse directly (`TheSim:GetPosition`) still sees the real one, so a box dragged on the screen is still simulated through the mod's own entry points.
 
 ## Mod-specific helpers
 

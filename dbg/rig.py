@@ -129,15 +129,57 @@ def stub_paths() -> dict[str, Path | None]:
     paths = {
         "client": user_dir / "customcommands.lua" if user_dir else None,
         "server": config.SHARD_DIR / "customcommands.lua",
+        "caves": config.CAVES_DIR / "customcommands.lua",
     }
     for index in extra_clients_prepared():
         paths[f"client{index}"] = extra_user_dir(index) / "customcommands.lua"
     return paths
 
 
+def host_stub_paths() -> list[Path]:
+    """The stubs in the save slots of the rig's own hosted worlds (host_stubs), for `uninstall`."""
+    user_dir = config.client_user_dir()
+    found = []
+    for path in sorted(user_dir.glob("Cluster_*/*/customcommands.lua")) if user_dir else ():
+        if BOOT_BEGIN in path.read_text(errors="replace"):
+            found.append(path)
+    return found
+
+
+# The cluster is always one of two shards (the forest, "Master", and the caves); the caves' process is
+# only started when asked for (`up --caves`). A master whose caves are not running is the forest alone:
+# its sinkholes say that the world below is not there.
+SHARD_SECTION = """[SHARD]
+shard_enabled = true
+bind_ip = 127.0.0.1
+master_ip = 127.0.0.1
+master_port = {port}
+cluster_key = dst-debugger
+"""
+CAVES_ID = "2"          # the caves' id as a world to migrate to (the master's is always "1")
+
+
+def set_ini_section(text: str, section: str) -> str:
+    """`text` with the ini section that `section` begins with replaced by it (or added)."""
+    name = section.split("\n", 1)[0].strip()
+    kept, skipping = [], False
+    for line in text.splitlines():
+        if line.strip().startswith("["):
+            skipping = line.strip() == name
+        if not skipping:
+            kept.append(line)
+    return "\n".join(kept).rstrip("\n") + "\n\n" + section
+
+
+def write_if_changed(path: Path, text: str) -> None:
+    if not path.exists() or path.read_text() != text:
+        path.write_text(text)
+
+
 def write_cluster() -> None:
-    cluster, shard = config.CLUSTER_DIR, config.SHARD_DIR
+    cluster, shard, caves = config.CLUSTER_DIR, config.SHARD_DIR, config.CAVES_DIR
     shard.mkdir(parents=True, exist_ok=True)
+    caves.mkdir(parents=True, exist_ok=True)
     ini = cluster / "cluster.ini"
     if not ini.exists():
         ini.write_text("""[GAMEPLAY]
@@ -155,27 +197,43 @@ cluster_password =
 
 [MISC]
 console_enabled = true
-
-[SHARD]
-shard_enabled = false
 """)
-    (shard / "server.ini").write_text(f"""[NETWORK]
+    write_if_changed(ini, set_ini_section(ini.read_text(), SHARD_SECTION.format(port=CFG["shard_port"])))
+    write_if_changed(shard / "server.ini", f"""[NETWORK]
 server_port = {CFG['server_port']}
 
 [SHARD]
 is_master = true
+name = Master
+id = 1
 
 [ACCOUNT]
 encode_user_path = true
 """)
-    override = shard / "worldgenoverride.lua"
-    if not override.exists():
-        override.write_text("""return {
+    write_if_changed(caves / "server.ini", f"""[NETWORK]
+server_port = {CFG['caves_port']}
+
+[SHARD]
+is_master = false
+name = Caves
+id = {CAVES_ID}
+
+[STEAM]
+master_server_port = 27017
+authentication_port = 8767
+
+[ACCOUNT]
+encode_user_path = true
+""")
+    for folder, preset in ((shard, "SURVIVAL_TOGETHER"), (caves, "DST_CAVE")):
+        override = folder / "worldgenoverride.lua"
+        if not override.exists():
+            override.write_text(f"""return {{
     override_enabled = true,
-    worldgen_preset = "SURVIVAL_TOGETHER",
-    settings_preset = "SURVIVAL_TOGETHER",
-    overrides = {},
-}
+    worldgen_preset = "{preset}",
+    settings_preset = "{preset}",
+    overrides = {{}},
+}}
 """)
     write_modoverrides()
     admins = cluster / "adminlist.txt"
@@ -275,8 +333,9 @@ def write_modoverrides() -> None:
         options = "".join(f" [{lua_value(k)}] = {lua_value(v)}," for k, v in sorted(spec["options"].items()))
         lines.append(f"    [{lua_value(name)}] = {{ enabled = true, configuration_options = {{{options} }} }},")
     lines.append("}")
-    config.SHARD_DIR.mkdir(parents=True, exist_ok=True)
-    (config.SHARD_DIR / "modoverrides.lua").write_text("\n".join(lines) + "\n")
+    for shard in (config.SHARD_DIR, config.CAVES_DIR):      # every shard of a cluster runs the same mods
+        shard.mkdir(parents=True, exist_ok=True)
+        (shard / "modoverrides.lua").write_text("\n".join(lines) + "\n")
 
 
 def copy_mod(source: Path, target: Path, server_only: bool = False) -> None:
@@ -326,16 +385,17 @@ def install() -> list[str]:
         done.append("client: no Klei user directory found (start the game once)")
     elif write_stub(paths["client"], "client", config.CLIENT_IS_PROTON):
         done.append(f"client stub -> {paths['client']}")
-    if write_stub(paths["server"], "server", False):
-        done.append(f"server stub -> {paths['server']}")
+    for role in ("server", "caves"):
+        if write_stub(paths[role], role, False):
+            done.append(f"{role} stub -> {paths[role]}")
     for role, path in paths.items():
-        if role not in ("client", "server") and write_stub(path, role, config.CLIENT_IS_PROTON):
+        if role not in ("client", "server", "caves") and write_stub(path, role, config.CLIENT_IS_PROTON):
             done.append(f"{role} stub -> {path}")
     return done
 
 
 def uninstall() -> list[str]:
-    return [f"removed stub from {path}" for path in stub_paths().values()
+    return [f"removed stub from {path}" for path in list(stub_paths().values()) + host_stub_paths()
             if path is not None and remove_stub(path)]
 
 
@@ -462,10 +522,17 @@ def relay_hosts() -> str:
     return ",".join(client_ip(index) for index in range(1, MAX_CLIENTS + 1))
 
 
+def relay_ports() -> str:
+    """What the relay is given after its addresses: the master's port pair, the target host, then the
+    caves' pair (the relay serves both shards whether or not the caves run)."""
+    return (f"{CFG['expose_port']} {CFG['host_ip']} {CFG['server_port']} "
+            f"{CFG['caves_expose_port']} {CFG['caves_port']}")
+
+
 def relay_running(current: bool = False) -> bool:
-    """current: and it serves every client address (an older one served only the first)."""
+    """current: and it serves every client address and every shard (an older one did not)."""
     lines = out(f"pgrep -af '{RELAY_PATTERN}'").splitlines()
-    return any(not current or f" {relay_hosts()} " in line for line in lines)
+    return any(not current or line.rstrip().endswith(f" {relay_hosts()} {relay_ports()}") for line in lines)
 
 
 def relay_start() -> bool:
@@ -476,8 +543,7 @@ def relay_start() -> bool:
     config.RUN.mkdir(exist_ok=True)
     relay = Path(__file__).with_name("udp_relay.py")
     log = config.RUN / "relay.log"
-    cmd = (f"sudo ip netns exec {NETNS} python3 {shlex.quote(str(relay))} {relay_hosts()} {CFG['expose_port']} "
-           f"{CFG['host_ip']} {CFG['server_port']}")
+    cmd = f"sudo ip netns exec {NETNS} python3 {shlex.quote(str(relay))} {relay_hosts()} {relay_ports()}"
     subprocess.Popen(cmd, shell=True, stdout=log.open("a"), stderr=subprocess.STDOUT,
                      stdin=subprocess.DEVNULL, start_new_session=True)
     for _ in range(30):
@@ -544,25 +610,51 @@ def daemon_stop() -> None:
         sh(f"tmux kill-window -t {SESSION}:daemon", check=False)
 
 
+def shard_pids(shard: str | None = None) -> list[int]:
+    """The dedicated server processes of the rig's own cluster (of that shard: "Master", "Caves"). The
+    servers the game starts for a world a client hosts with caves have the same process name and are
+    not these: they belong to that client."""
+    cluster = f"-cluster {CFG['cluster']} "
+    return [int(line.split()[0]) for line in out(f"pgrep -x -a {SERVER_COMM}").splitlines()
+            if cluster in line + " " and (shard is None or f"-shard {shard}" in line)]
+
+
+def shard_running(shard: str) -> bool:
+    return bool(shard_pids(shard))
+
+
 def server_running() -> bool:
-    return ok(f"pgrep -x {SERVER_COMM}")
+    return shard_running("Master")
+
+
+def caves_running() -> bool:
+    return shard_running("Caves")
+
+
+def shard_start(shard: str, window: str, port: int) -> None:
+    if f":{port}" in out("ss -lunH"):
+        raise SystemExit(f"UDP port {port} is already in use (is the game client hosting a world?)")
+    command = (f"LD_LIBRARY_PATH=./lib64 ./{config.SERVER_BIN} -console -cluster {shlex.quote(CFG['cluster'])} "
+               f"-shard {shard}; echo; echo '[server exited - press enter]'; read _")
+    tmux_run(window, command, cwd=config.SERVER_BIN_DIR)
 
 
 def server_start() -> None:
     if server_running():
         return
-    port = CFG["server_port"]
-    if f":{port}" in out("ss -lunH"):
-        raise SystemExit(f"UDP port {port} is already in use (is the game client hosting a world?)")
     install_server_mods()
-    command = (f"LD_LIBRARY_PATH=./lib64 ./{config.SERVER_BIN} -console -cluster {shlex.quote(CFG['cluster'])} "
-               f"-shard Master; echo; echo '[server exited - press enter]'; read _")
-    tmux_run("server", command, cwd=config.SERVER_BIN_DIR)
+    shard_start("Master", "server", CFG["server_port"])
     if CFG.get("server_window"):
         try:
             server_window_show()
         except (Exception, SystemExit):     # a window nobody can open is no reason not to start the server
             pass
+
+
+def caves_start() -> None:
+    """The caves' shard, next to a master that runs (it finds the master by itself and the two connect)."""
+    if not caves_running():
+        shard_start("Caves", "caves", CFG["caves_port"])
 
 
 def server_send(line: str) -> None:
@@ -572,38 +664,51 @@ def server_send(line: str) -> None:
 
 
 def server_kill() -> None:
-    sh(f"pkill -x {SERVER_COMM}", check=False)
-    for _ in range(30):
-        if not server_running():
+    for signal in ("TERM", "KILL"):
+        pids = shard_pids()
+        if not pids:
             break
-        time.sleep(0.1)
-    else:
-        sh(f"pkill -9 -x {SERVER_COMM}", check=False)
-    if tmux_has("server"):
-        sh(f"tmux kill-window -t {SESSION}:server", check=False)
+        sh(f"kill -{signal} " + " ".join(map(str, pids)), check=False)
+        for _ in range(30):
+            if not shard_pids():
+                break
+            time.sleep(0.1)
+    for window in ("server", "caves"):
+        if tmux_has(window):
+            sh(f"tmux kill-window -t {SESSION}:{window}", check=False)
+
+
+SAVE_SHARD = """
+    if TheWorld == nil then return "no world" end
+    for _, player in ipairs(AllPlayers) do player:OnDespawn() end
+    TheSystemService:EnableStorage(true)
+    return dbg.defer(function(resolve)
+        ShardGameIndex:SaveCurrent(function() resolve(true, "saved") end, true)
+    end)"""
 
 
 def server_stop(dbg, save: bool = True) -> str:
     """Save through the bridge, then kill: the native server lingers ~2 minutes
-    after c_shutdown, and the save is on disk as soon as the eval returns."""
-    if not server_running():
+    after c_shutdown, and the save is on disk as soon as the eval returns. Every
+    shard that runs saves itself (the caves first: a master that is gone takes them along)."""
+    if not server_running() and not caves_running():
         return "not running"
-    note = "killed without saving"
-    if save:
+    notes = []
+    for role, running in (("caves", caves_running()), ("master", server_running())):
+        if not running:
+            continue
+        if not save:
+            notes.append(f"{role} killed without saving")
+            continue
         try:
-            result = dbg.eval("server", """
-                if TheWorld == nil then return "no world" end
-                for _, player in ipairs(AllPlayers) do player:OnDespawn() end
-                TheSystemService:EnableStorage(true)
-                return dbg.defer(function(resolve)
-                    ShardGameIndex:SaveCurrent(function() resolve(true, "saved") end, true)
-                end)""", timeout=20, connect=6)
-            note = str(result.get("values", [result.get("error")])[0])
+            result = dbg.eval(role, SAVE_SHARD, timeout=20, connect=6)
+            notes.append(f"{role} " + str(result.get("values", [result.get("error")])[0]))
         except Exception as exc:  # daemon down: fall through to a plain kill
-            note = f"not saved ({exc})"
+            notes.append(f"{role} not saved ({exc})")
     server_kill()
     dbg.forget("server")
-    return note
+    dbg.forget("caves")
+    return ", ".join(notes)
 
 
 # ---- game client ------------------------------------------------------------
@@ -646,6 +751,67 @@ def client_pids() -> dict[int, int]:
 def client_running(index: int | None = None) -> bool:
     pids = client_pids()
     return bool(pids) if index is None else index in pids
+
+
+SLOT_SETTINGS = ("cluster.ini", "modoverrides.lua", "leveldataoverride.lua", "server.ini", "shardindex")
+
+
+def save_slot_marks() -> dict[str, str]:
+    """A checksum of every settings file of the first client's save slots (the worlds the player hosts),
+    by path below the client's folder. Host mode loads one slot and must leave every other one alone:
+    `up --host` takes these before and compares after (changed_save_slots)."""
+    import hashlib
+    user_dir = config.client_user_dir()
+    marks = {}
+    if user_dir is None:
+        return marks
+    for cluster in sorted(user_dir.glob("Cluster_*")) + sorted(user_dir.glob("CloudSaves/Cluster_*")):
+        for path in sorted(cluster.rglob("*")):
+            if path.is_file() and path.name in SLOT_SETTINGS:
+                marks[str(path.relative_to(user_dir))] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return marks
+
+
+def host_slots(name: str) -> list[Path]:
+    """The folders of the first client's save slots whose world has that server name (its cluster.ini).
+    There is to be one at most: `up --host` refuses to go on with more."""
+    user_dir = config.client_user_dir()
+    found = []
+    for cluster in sorted(user_dir.glob("Cluster_*")) if user_dir else ():
+        ini = cluster / "cluster.ini"
+        if ini.is_file() and re.search(rf"(?m)^\s*cluster_name\s*=\s*{re.escape(name)}\s*$",
+                                       ini.read_text(errors="replace")):
+            found.append(cluster)
+    return found
+
+
+def host_slot(name: str) -> Path | None:
+    """The folder of the save slot with that server name, when there is one."""
+    found = host_slots(name)
+    return found[0] if found else None
+
+
+def host_stubs(name: str) -> list[str]:
+    """A world with caves that a client hosts is run by two servers the game starts itself; each reads
+    customcommands.lua from its shard's folder in that save slot. Puts the rig's kernel there (the slot
+    is the rig's own world, found by its name). Returns what it wrote."""
+    slot = host_slot(name)
+    if slot is None:
+        return []
+    done = []
+    for shard, role in (("Master", "server"), ("Caves", "caves")):
+        folder = slot / shard
+        if folder.is_dir() and write_stub(folder / "customcommands.lua", role, config.CLIENT_IS_PROTON):
+            done.append(f"{role} stub -> {slot.name}/{shard}")
+    return done
+
+
+def changed_save_slots(before: dict[str, str], hosted_slot: int | None) -> list[str]:
+    """The settings files of slots other than the hosted one that are not what they were."""
+    own = f"Cluster_{hosted_slot}/" if hosted_slot is not None else None
+    after = save_slot_marks()
+    return sorted(path for path in set(before) | set(after)
+                  if before.get(path) != after.get(path) and not (own and path.startswith(own)))
 
 
 def client_start() -> bool:

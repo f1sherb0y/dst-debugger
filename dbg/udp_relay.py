@@ -12,7 +12,10 @@ address is answered from it and forwarded to the target from it, so all of one
 client's traffic carries that address as its source, in both directions: that
 is what the per-client netem bands match on.
 
-    udp_relay.py LISTEN_HOST[,LISTEN_HOST...] LISTEN_PORT TARGET_HOST TARGET_PORT
+    udp_relay.py LISTEN_HOST[,LISTEN_HOST...] LISTEN_PORT TARGET_HOST TARGET_PORT [LISTEN_PORT TARGET_PORT ..]
+
+Further pairs of ports are further servers on the target host, reached through
+the same addresses: the shards of one cluster (the caves).
 
 Every packet of every client goes through this one process, so when it stands
 still the whole link does: the game at both ends runs on at 60 frames a
@@ -113,15 +116,17 @@ async def watch():
 
 
 async def main():
-    hosts, listen_port, target_host, target_port = (
-        sys.argv[1].split(","), int(sys.argv[2]), sys.argv[3], int(sys.argv[4]))
+    hosts, target_host = sys.argv[1].split(","), sys.argv[3]
+    ports = [(int(sys.argv[2]), int(sys.argv[4]))]
+    ports += [(int(a), int(b)) for a, b in zip(sys.argv[5::2], sys.argv[6::2])]
     loop = asyncio.get_running_loop()
     relays = []
-    for host in hosts:
-        relay = Relay(host, (target_host, target_port))
-        await loop.create_datagram_endpoint(lambda relay=relay: relay, local_addr=(host, listen_port))
-        relays.append(relay)
-    print(f"udp_relay: {','.join(hosts)} port {listen_port} <-> {target_host}:{target_port}", flush=True)
+    for listen_port, target_port in ports:
+        for host in hosts:
+            relay = Relay(host, (target_host, target_port))
+            await loop.create_datagram_endpoint(lambda relay=relay: relay, local_addr=(host, listen_port))
+            relays.append(relay)
+        print(f"udp_relay: {','.join(hosts)} port {listen_port} <-> {target_host}:{target_port}", flush=True)
     lock_memory()
     loop.create_task(watch())
     while True:

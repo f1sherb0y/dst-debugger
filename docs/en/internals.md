@@ -58,12 +58,17 @@ scenarios/             built-in self-tests       run/             timeline, repo
 - A dedicated server processes one client tick's RPCs per frame and drops queued RPCs beyond 20 per player (`Rate limiting RPCs from ..`). `rpc<` in the timeline is logged before queueing.
 - `Inventory:DestroyContents()` removes one item per stack rather than the full stack; use `dbg.empty_inventory()`.
 - Passing `-nosound` crashes the client during prefab loading.
+- The save index (`ShardSaveGameIndex`) is valid only in the Lua state of the main menu; world generation runs in another Lua state where it is empty and marked `invalid`, so every slot looks free there.
+- A host has no RPCs: a click its state graph does not take is not dropped but performed as a failure on the spot (`EntityScript:PushBufferedAction`). Clicks during the wind-up of tool work (the tags `prechop`, `premine` and the like, without `busy`) are of that kind.
+- A local-only dedicated server takes a game port from 10998 to 11018 and no other: with another one it does not fail, it listens on 10999.
+- A client that changes shard is told the other shard's own port and makes the connection from its next Lua state (`MigrateToServer` → `StartNextInstance`). A master forwards a joining client to the shard its character was saved in within a few frames of the join. Both go round a relay unless the port is rewritten in that call, and the rewrite has to be in place when the Lua state starts: it is the kernel's (`dbg.relay`), with its map kept in the game's own storage.
+- Hosting a world with caves keeps the client on the main menu under `LaunchingServerPopup` for half a minute while the game's two servers start (`TheSystemService:StartDedicatedServers`); starting another world there stops them. A world without caves leaves the menu at once.
 - The game loads mods via `../mods`, ignores symlinked directories, and hides `workshop-*` folders not reported as subscribed by Steam.
 - XWayland game windows can be moved/resized via `wmctrl -i -r <id> -e 0,x,y,w,h`.
 
 ## Not yet supported
 
-- Host mode (client hosting its own world).
+- Server mods or further clients on a hosted world (host mode itself: [Host mode](host.md)).
 - Extra clients when client 1 runs natively on Linux (non-Proton).
 - Asymmetric latency per direction on a single link.
-- Real mouse drags in scenarios.
+- Real mouse drags in scenarios (single clicks can use the virtual mouse, `t.point` / `t.press`: see [Writing scenarios](scenarios.md)).

@@ -274,3 +274,49 @@ function dbg.screen()
     local screen = fe ~= nil and fe:GetActiveScreen() or nil
     return screen ~= nil and screen.name or nil
 end
+
+-- A light without a body, for dbg.light on either side: it is in no save and
+-- is sent to nobody. What it lights is lit for the game's own darkness rules
+-- on the side that made it.
+function dbg.make_light(x, z, radius)
+    local inst = CreateEntity()
+    inst.entity:AddTransform()
+    inst.entity:AddLight()
+    inst:AddTag("FX")
+    inst:AddTag("NOCLICK")
+    inst:AddTag("NOBLOCK")
+    inst.persists = false
+    inst.Light:SetRadius(radius or 30)
+    inst.Light:SetIntensity(0.85)
+    inst.Light:SetFalloff(0.35)
+    inst.Light:SetColour(1, 1, 1)
+    inst.Light:Enable(true)
+    inst.Transform:SetPosition(x, 0, z)
+    return inst
+end
+
+-- Where this instance has the player's character, into the timeline: a line
+-- whenever it changed footing, and five times a second while it moves. The
+-- server's and a client's line side by side show what neither log shows
+-- alone: a client whose picture of its own character is not where the server
+-- has it (a hop one of them did not make, a picture seconds old).
+function dbg.trace_place(on)
+    if not on then dbg.tickers["trace.place"] = nil return false end
+    local last = {}
+    dbg.tickers["trace.place"] = function()
+        local player = dbg.player()
+        local world = rawget(_G, "TheWorld")
+        if player == nil or world == nil or not player:IsValid() then return end
+        local x, _, z = player.Transform:GetWorldPosition()
+        local platform = player:GetCurrentPlatform()
+        local on_what = platform ~= nil and platform.prefab or "-"
+        local now = GetTime()
+        if on_what ~= last.on or (now - (last.at or 0) >= 0.2
+                and (x - (last.x or 0)) ^ 2 + (z - (last.z or 0)) ^ 2 > 0.04) then
+            last.on, last.at, last.x, last.z = on_what, now, x, z
+            print(string.format("[dst-debugger] place: (%.2f, %.2f) on %s%s", x, z, on_what,
+                world.Map:IsVisualGroundAtPoint(x, 0, z) and "" or " over water"))
+        end
+    end
+    return true
+end

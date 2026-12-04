@@ -9,7 +9,9 @@ Run `dstd <command> --help` for full options (`dstd` is shorthand for `dst-debug
 | Command | Description |
 |---|---|
 | `up [profile] [--clients N] [--character X] [--no-client]` | Start daemon, network namespace, server, and client(s); join and spawn |
-| `down [--nosave] [--quit-client]` | Save, stop server, remove namespace, stop daemon |
+| `up --caves` | [Caves](caves.md): a second shard is started and the players are taken underground |
+| `up --host [--caves] [--character X]` | [Host mode](host.md): no dedicated server, client 1 hosts a world of its own (with `--caves`: one with caves) |
+| `down [--nosave] [--quit-client]` | Save, stop server, remove namespace, stop daemon (host mode: save the world and go back to the main menu) |
 | `status` (`st`) | Show running processes, state, and clock sync accuracy |
 | `server start\|stop\|restart\|kill\|log\|send <line>` | Control the dedicated server; `send` runs a console command |
 | `server show\|hide` | Open or close the server log terminal window |
@@ -26,7 +28,8 @@ Run `dstd <command> --help` for full options (`dstd` is shorthand for `dst-debug
 | Command | Description |
 |---|---|
 | `c '<lua>'`, `c2` .. `c9` | Run Lua in a client |
-| `s '<lua>'` | Run Lua on the server |
+| `s '<lua>'` | Run Lua on the server (with [caves](caves.md): the shard the players are in) |
+| `eval master '<lua>'`, `eval caves '<lua>'` | Run Lua on the forest's shard / the caves' shard |
 | `m '<lua>'` | Run Lua in the mod's environment on the client |
 | `wait <role> '<expr>'` | Block until expression is truthy (checked every game tick) |
 
