@@ -78,12 +78,24 @@ end
 local RPC_NAMES = {}
 for name, code in pairs(RPC) do RPC_NAMES[code] = name end
 
--- RPCs whose first argument is an action code
+-- RPCs whose first argument is an action code, mapped to the argument index
+-- of `mod_name` (0 when the RPC carries no mod_name; see networkclientrpc.lua).
 local ACTION_FIRST = {
-    LeftClick = true, RightClick = true, ActionButton = true, ControllerActionButton = true,
-    ControllerActionButtonPoint = true, ControllerAltActionButton = true,
-    ControllerAltActionButtonPoint = true, DoubleTapAction = true, InteractionTarget = true,
+    LeftClick = 8, RightClick = 9, ActionButton = 5, ControllerActionButton = 5,
+    ControllerActionButtonPoint = 6, ControllerAltActionButton = 5,
+    ControllerAltActionButtonPoint = 7, DoubleTapAction = 5, InteractionTarget = 0,
 }
+
+local function action_by_code(code, mod_name)
+    if type(mod_name) == "string" then
+        local by_mod = rawget(_G, "MOD_ACTIONS_BY_ACTION_CODE")
+        local mod_actions = by_mod ~= nil and by_mod[mod_name] or nil
+        if mod_actions ~= nil and mod_actions[code] ~= nil then
+            return mod_actions[code]
+        end
+    end
+    return ACTIONS_BY_ACTION_CODE[code]
+end
 
 -- Asked for every RPC, and a predicted walk sends 30 a second: looked up, not searched.
 -- Run requests and their stop are traced always: a mod sends one per stretch of
@@ -120,8 +132,10 @@ local function rpc_line(code, args, n)
     while n > 0 and args[n] == nil do n = n - 1 end
     for i = 1, n do
         local value = args[i]
-        if i == 1 and ACTION_FIRST[name] and type(value) == "number" then
-            local action = ACTIONS_BY_ACTION_CODE[value]
+        local mod_index = i == 1 and ACTION_FIRST[name] or nil
+        if mod_index ~= nil and type(value) == "number" then
+            local mod_name = mod_index > 0 and args[mod_index] or nil
+            local action = action_by_code(value, mod_name)
             parts[#parts + 1] = action ~= nil and action.id or ("action#" .. value)
         else
             parts[#parts + 1] = fmt(value)
@@ -209,11 +223,11 @@ if SERVER then
         end
     end)
 
-    local function after_click(mine, self, actioncode, label, ...)
+    local function after_click(mine, self, actioncode, mod_name, label, ...)
         click = nil
         safe(function()
             if actioncode ~= nil and not mine.reached then
-                local wanted = ACTIONS_BY_ACTION_CODE[actioncode]
+                local wanted = action_by_code(actioncode, mod_name)
                 emit(self.inst, "click", label, wanted ~= nil and wanted.id or tostring(actioncode),
                     "-> NO MATCH (server resolved lmb=" .. act(mine.lmb) .. " rmb=" .. act(mine.rmb)
                     .. " enabled=" .. tostring(self:IsEnabled()) .. ")")
@@ -222,18 +236,19 @@ if SERVER then
         return ...
     end
 
-    local function trace_click(method, label)
+    local function trace_click(method, label, mod_arg)
         dbg.hook(PlayerController, method, "trace." .. method, function(orig)
             return function(self, actioncode, ...)
                 local mine = {}
                 click = mine
-                return after_click(mine, self, actioncode, label, orig(self, actioncode, ...))
+                local mod_name = mod_arg ~= nil and select(mod_arg, ...) or nil
+                return after_click(mine, self, actioncode, mod_name, label, orig(self, actioncode, ...))
             end
         end)
     end
-    trace_click("OnRemoteLeftClick", "L")
-    trace_click("OnRemoteRightClick", "R")
-    trace_click("OnRemoteActionButton", "space")
+    trace_click("OnRemoteLeftClick", "L", 6)
+    trace_click("OnRemoteRightClick", "R", 7)
+    trace_click("OnRemoteActionButton", "space", 4)
 end
 
 --------------------------------------------------------------------------

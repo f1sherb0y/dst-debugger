@@ -245,4 +245,103 @@ do
     _G.ThePlayer = orig_ThePlayer
 end
 
+-- --------------------------------------------------------------------------
+-- trace.lua: resolve modded RPC and click action codes via MOD_ACTIONS_BY_ACTION_CODE
+-- --------------------------------------------------------------------------
+do
+    local logs = {}
+    local sent = {}
+    local hooks = {}
+    local function fake_hook(tbl, key, id, wrap)
+        local orig = tbl[key]
+        hooks[id] = { tbl = tbl, key = key, orig = orig }
+        tbl[key] = wrap(orig)
+    end
+    local function fake_unhook(id)
+        local h = hooks[id]
+        if h then h.tbl[h.key] = h.orig; hooks[id] = nil end
+    end
+
+    local fake_pc = {
+        DoAction = function() end,
+        OnRemoteLeftClick = function() end,
+        OnRemoteRightClick = function() end,
+        OnRemoteActionButton = function() end,
+        IsEnabled = function() return true end,
+    }
+    local fake_picker = { DoGetMouseActions = function() return nil, nil end }
+    local orig_req_pc = package.loaded["components/playercontroller"]
+    local orig_req_picker = package.loaded["components/playeractionpicker"]
+    package.loaded["components/playercontroller"] = fake_pc
+    package.loaded["components/playeractionpicker"] = fake_picker
+
+    _G.RPC = { LeftClick = 1, RightClick = 2, ActionButton = 3, ClearActionHold = 99 }
+    _G.ACTIONS = { CASTAOE = { id = "CASTAOE" }, SCYTHE = { id = "SCYTHE" } }
+    _G.ACTIONS_BY_ACTION_CODE = { [42] = { id = "CASTAOE" }, [43] = { id = "BUNDLESTORE" } }
+    _G.MOD_ACTIONS_BY_ACTION_CODE = {
+        sample_mod = { [42] = { id = "CUSTOM_WORK" }, [43] = { id = "CUSTOM_RMB" } },
+    }
+    _G.EntityScript = {
+        PushBufferedAction = function() end,
+        PerformBufferedAction = function() return true end,
+        ClearBufferedAction = function() end,
+    }
+    _G.StateGraphInstance = { GoToState = function() end }
+    _G.AllPlayers = {}
+    _G.HandleRPC = function() end
+
+    -- Server side: rpc< and click L/R -> NO MATCH must use MOD_ACTIONS_BY_ACTION_CODE
+    _G.dbg = {
+        role = "server",
+        hooks = hooks,
+        tickers = {},
+        PROBE_MARK = "__probe__",
+        hook = fake_hook,
+        unhook = fake_unhook,
+        desc = function(e) return tostring(e.prefab or "ent") end,
+        fmtpos = function(x, z) return string.format("%d %d", x, z) end,
+        log = function(...)
+            local t = {}
+            for i = 1, select("#", ...) do t[i] = tostring(select(i, ...)) end
+            logs[#logs + 1] = table.concat(t, " ")
+        end,
+    }
+    local tfn, terr = loadfile("lua/trace.lua")
+    check(tfn ~= nil, "load trace.lua (server): " .. tostring(terr))
+    tfn()
+
+    local sender = { userid = "U1", player_classified = {}, prefab = "wilson" }
+    _G.HandleRPC(sender, 1, _G.RPC.LeftClick, { 42, 10, 20, { GUID = 1, prefab = "bush" }, false, 8, nil, "sample_mod" })
+    _G.HandleRPC(sender, 2, _G.RPC.RightClick, { 43, 10, 20, { GUID = 1, prefab = "bush" }, 0, true, 8, nil, "sample_mod" })
+    _G.HandleRPC(sender, 3, _G.RPC.LeftClick, { 42, 10, 20, { GUID = 1, prefab = "bush" }, true, 8, nil, nil })
+    fake_pc.OnRemoteLeftClick({ inst = sender, IsEnabled = function() return true end },
+        42, { x = 10, z = 20 }, nil, false, 8, nil, "sample_mod")
+    fake_pc.OnRemoteRightClick({ inst = sender, IsEnabled = function() return true end },
+        43, { x = 10, z = 20 }, nil, 0, true, 8, nil, "sample_mod")
+
+    check(logs[1] and logs[1]:find("rpc< LeftClick CUSTOM_WORK ", 1, true),
+        "trace server rpc< LeftClick mod action: " .. tostring(logs[1]))
+    check(logs[2] and logs[2]:find("rpc< RightClick CUSTOM_RMB ", 1, true),
+        "trace server rpc< RightClick mod action: " .. tostring(logs[2]))
+    check(logs[3] and logs[3]:find("rpc< LeftClick CASTAOE ", 1, true),
+        "trace server rpc< vanilla action still resolves: " .. tostring(logs[3]))
+    check(logs[4] and logs[4]:find("click L CUSTOM_WORK -> NO MATCH", 1, true),
+        "trace server OnRemoteLeftClick NO MATCH mod action: " .. tostring(logs[4]))
+    check(logs[5] and logs[5]:find("click R CUSTOM_RMB -> NO MATCH", 1, true),
+        "trace server OnRemoteRightClick NO MATCH mod action: " .. tostring(logs[5]))
+
+    -- Client side: rpc> must also resolve mod_name
+    logs = {}
+    local net_index = { SendRPCToServer = function(_, ...) sent[#sent + 1] = { ... } end }
+    _G.TheNet = setmetatable({}, { __index = net_index })
+    _G.dbg.role = "client"
+    tfn()
+    _G.TheNet:SendRPCToServer(_G.RPC.LeftClick, 42, 10, 20, { GUID = 1, prefab = "bush" }, false, 8, nil, "sample_mod")
+    check(logs[1] and logs[1]:find("rpc> LeftClick CUSTOM_WORK ", 1, true),
+        "trace client rpc> LeftClick mod action: " .. tostring(logs[1]))
+
+    package.loaded["components/playercontroller"] = orig_req_pc
+    package.loaded["components/playeractionpicker"] = orig_req_picker
+end
+
 print(string.format("dst-debugger lua_spec: %d checks passed", passed))

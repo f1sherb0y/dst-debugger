@@ -50,6 +50,15 @@ def run(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, cwd=cwd, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
 
+def _parse_rsync_changes(stdout: str) -> list[str]:
+    changed = []
+    for line in stdout.splitlines():
+        flags, _, name = line.partition("|")
+        if flags.startswith("*deleting") or (len(flags) > 1 and flags[1] == "f"):
+            changed.append(name)
+    return changed
+
+
 def rsync_changes(sources: list[str], dest: Path, cwd: Path) -> list[str]:
     """rsync and return the files it created, updated or deleted (relative to dest)."""
     dest.mkdir(parents=True, exist_ok=True)
@@ -59,12 +68,20 @@ def rsync_changes(sources: list[str], dest: Path, cwd: Path) -> list[str]:
                  cwd=cwd)
     if result.returncode != 0:
         raise SyncError("rsync failed:\n" + result.stdout)
-    changed = []
-    for line in result.stdout.splitlines():
-        flags, _, name = line.partition("|")
-        if flags.startswith("*deleting") or (len(flags) > 1 and flags[1] == "f"):
-            changed.append(name)
-    return changed
+    return _parse_rsync_changes(result.stdout)
+
+
+def deploy_drift(spec: dict) -> list[str]:
+    """Files where spec['deploy'] differs from spec['dist'] (e.g. Steam validated a
+    Workshop folder and overwrote part of it after the last sync)."""
+    dist, deploy = spec.get("dist"), spec.get("deploy")
+    if not dist or not deploy or not dist.is_dir() or not deploy.is_dir():
+        return []
+    result = run(["rsync", "-a", "--checksum", "--delete", "--dry-run", "--out-format=%i|%n",
+                  str(dist) + "/", str(deploy) + "/"])
+    if result.returncode != 0:
+        return []
+    return _parse_rsync_changes(result.stdout)
 
 
 def validate(spec: dict, files: list[str]) -> None:

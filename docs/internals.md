@@ -64,6 +64,7 @@ scenarios/             内置自检场景              run/             时间�
 - 客户端换分片时拿到的是另一个分片自己的端口，并由下一个 Lua 状态去连接（`MigrateToServer` → `StartNextInstance`）。主分片会在加入后的几帧内把客户端转到角色存档所在的分片。两者都会绕过中继，除非在这次调用里改写端口，而且改写必须在 Lua 状态一启动就到位：这由内核负责（`dbg.relay`），端口表存在游戏自己的存储里。
 - 开带洞穴的世界时，客户端会在主菜单上停留半分钟（`LaunchingServerPopup`），等游戏自己的两个服务器启动（`TheSystemService:StartDedicatedServers`）；此时再开另一个世界会把它们关掉。不带洞穴的世界则立刻离开菜单。
 - 游戏通过 `../mods` 访问模组：不列出符号链接目录，且隐藏 Steam 未标记为已订阅的 `workshop-*` 目录。
+- 客户端回到主菜单或校验创意工坊条目时，Steam 可能将 `workshop/content/322330/<id>` 中的部分文件覆写回远端版本（造成新旧混杂）；`status` 与 `run` 会对比 `dist/` 与部署目录并在发生漂移时提前报错。
 - XWayland 下的游戏窗口可用 `wmctrl -i -r <id> -e 0,x,y,w,h` 移动和缩放。
 
 ## 尚未支持

@@ -64,6 +64,7 @@ scenarios/             built-in self-tests       run/             timeline, repo
 - A client that changes shard is told the other shard's own port and makes the connection from its next Lua state (`MigrateToServer` → `StartNextInstance`). A master forwards a joining client to the shard its character was saved in within a few frames of the join. Both go round a relay unless the port is rewritten in that call, and the rewrite has to be in place when the Lua state starts: it is the kernel's (`dbg.relay`), with its map kept in the game's own storage.
 - Hosting a world with caves keeps the client on the main menu under `LaunchingServerPopup` for half a minute while the game's two servers start (`TheSystemService:StartDedicatedServers`); starting another world there stops them. A world without caves leaves the menu at once.
 - The game loads mods via `../mods`, ignores symlinked directories, and hides `workshop-*` folders not reported as subscribed by Steam.
+- When returning to the main menu or validating a Workshop item, Steam may partially overwrite files in `workshop/content/322330/<id>` back to the published revision (leaving a mixed tree); `status` and `run` compare `dist/` against the deploy folder and stop early when they diverge.
 - XWayland game windows can be moved/resized via `wmctrl -i -r <id> -e 0,x,y,w,h`.
 
 ## Not yet supported

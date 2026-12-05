@@ -74,7 +74,8 @@ DEFAULTS = {
     "server_mods": {},
     # how the rig gets a server mod that is not simply in the Steam library's Workshop folder, by its game
     # name: "source" (a folder; relative to the rig's folder, ~ is the home folder), "server_only" (its
-    # code runs on the server only though its modinfo asks every client to have it)
+    # code runs on the server only though its modinfo asks every client to have it), "local_name" (a plain
+    # folder name without "workshop-", copied to server and clients so an unsubscribed all-client mod loads)
     "server_mod_install": {},
     # The mods under test: [mods.<name>] with `repo`, the mod's working copy (relative to the rig's folder,
     # ~ is the home folder). Everything else the rig needs to know about the mod is read from

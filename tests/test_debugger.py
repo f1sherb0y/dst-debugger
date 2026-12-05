@@ -112,6 +112,85 @@ class RigModsAndQuotingTests(unittest.TestCase):
         ok = rig.server_mods_named(["workshop-123456"])
         self.assertIn("workshop-123456", ok)
 
+    def test_server_mod_install_local_name_and_client_sync_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src_mod"
+            src.mkdir()
+            (src / "modinfo.lua").write_text('name = "local"\nall_clients_require_mod = true\n', encoding="utf-8")
+            srv_mods = root / "srv_mods"
+            cli_mods = root / "cli_mods"
+            emu_root = root / "emu"
+            emu_c2 = emu_root / "c2"
+            (emu_c2 / "bin64" / "steam_settings" / "mods").mkdir(parents=True)
+            (emu_c2 / "mods").mkdir(parents=True)
+            srv_mods.mkdir()
+            cli_mods.mkdir()
+            # Pre-existing unmarked user mod on client must NEVER be pruned
+            user_mod = cli_mods / "user_own_mod"
+            user_mod.mkdir()
+            (user_mod / "modinfo.lua").write_text('name = "mine"\n', encoding="utf-8")
+
+            state_file = root / "server_mods.json"
+            shard_dir = root / "Master"
+            caves_dir = root / "Caves"
+            fake_cfg = dict(
+                rig.CFG,
+                server_mods={},
+                server_mod_install={
+                    "workshop-999999": {
+                        "source": str(src),
+                        "local_name": "sample_local_mod",
+                    },
+                },
+            )
+            with (
+                mock.patch.object(rig, "SERVER_MODS_STATE", state_file),
+                mock.patch.object(rig, "SERVER_MODS_DIR", srv_mods),
+                mock.patch.object(rig, "CLIENT_MODS_DIR", cli_mods),
+                mock.patch.object(rig, "CFG", fake_cfg),
+                mock.patch.object(rig, "extra_clients_prepared", return_value=[2]),
+                mock.patch.object(rig, "emu_game_dir", return_value=emu_c2),
+                mock.patch.object(rig.config, "SHARD_DIR", shard_dir),
+                mock.patch.object(rig.config, "CAVES_DIR", caves_dir),
+            ):
+                # server_mods_named resolves local_name alias
+                named = rig.server_mods_named({"workshop-999999": {"opt": 1}})
+                self.assertEqual(set(named), {"sample_local_mod"})
+                self.assertTrue(rig.server_mods_set(named))
+                self.assertTrue((srv_mods / "sample_local_mod" / rig.SERVER_MOD_MARK).exists())
+                self.assertTrue((cli_mods / "sample_local_mod" / rig.SERVER_MOD_MARK).exists())
+                self.assertTrue((emu_c2 / "mods" / "sample_local_mod" / rig.SERVER_MOD_MARK).exists())
+                self.assertIn('"sample_local_mod"', (shard_dir / "modoverrides.lua").read_text(encoding="utf-8"))
+
+                # Switching off via workshop id cleans up server, client 1, AND extra client, keeping user mod
+                rig.server_mods_switch("workshop-999999", False)
+                rig.install_server_mods()
+                self.assertFalse((srv_mods / "sample_local_mod").exists())
+                self.assertFalse((cli_mods / "sample_local_mod").exists())
+                self.assertFalse((emu_c2 / "mods" / "sample_local_mod").exists())
+                self.assertTrue(user_mod.exists())
+
+                # Direct CLI switch on via workshop id inherits source + local_name from server_mod_install
+                rig.server_mods_switch("workshop-999999", True)
+                self.assertEqual(set(rig.server_mods()), {"sample_local_mod"})
+
+    def test_server_mod_local_name_validation(self) -> None:
+        bad_workshop = dict(
+            rig.CFG,
+            server_mod_install={"workshop-1": {"source": "/tmp/x", "local_name": "workshop-1"}},
+        )
+        with mock.patch.object(rig, "CFG", bad_workshop):
+            with self.assertRaises(SystemExit):
+                rig.server_mods_named(["workshop-1"])
+        bad_traversal = dict(
+            rig.CFG,
+            server_mod_install={"workshop-1": {"source": "/tmp/x", "local_name": "../escape"}},
+        )
+        with mock.patch.object(rig, "CFG", bad_traversal):
+            with self.assertRaises(SystemExit):
+                rig.server_mods_named(["workshop-1"])
+
     def test_server_mods_set_tracks_options_and_keeps_toml_tombstones(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state_file = Path(tmp) / "server_mods.json"
@@ -546,6 +625,21 @@ class ModsTests(unittest.TestCase):
         ok, msg = mods.hot_reload(mock.Mock(), {"modname": "demo"})
         self.assertFalse(ok)
         self.assertIn("reload", msg)
+
+    def test_deploy_drift_detects_overwritten_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dist = root / "dist"
+            deploy = root / "deploy"
+            dist.mkdir()
+            deploy.mkdir()
+            (dist / "a.lua").write_text("return 1\n", encoding="utf-8")
+            (deploy / "a.lua").write_text("return 1\n", encoding="utf-8")
+            spec = {"dist": dist, "deploy": deploy}
+            self.assertEqual(mods.deploy_drift(spec), [])
+            # Simulate Steam overwriting deploy/a.lua with an older revision
+            (deploy / "a.lua").write_text("return 0\n", encoding="utf-8")
+            self.assertEqual(mods.deploy_drift(spec), ["a.lua"])
 
     def test_wait_joined_returns_false_for_empty_boots(self) -> None:
         self.assertFalse(mods.wait_joined(mock.Mock(), {}, 1.0))

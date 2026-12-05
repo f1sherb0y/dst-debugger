@@ -1665,6 +1665,19 @@ def register(sub, dbg) -> None:
             if name not in available:
                 print(f"unknown scenario '{name}' (see `dst-debugger run --list`)", file=sys.stderr)
                 return 2
+        # Catch Steam silently overwriting part of a Workshop deploy folder before running mod scenarios
+        builtin_dir = (config.ROOT / "scenarios").resolve()
+        has_mod_scenarios = any(not available[n].resolve().is_relative_to(builtin_dir) for n in names)
+        if not args.dry and has_mod_scenarios:
+            mod_key = getattr(args, "mod", None) or config.default_mod()
+            if mod_key:
+                drifted = mods.deploy_drift(config.mod(mod_key))
+                if drifted:
+                    print(f"error: deploy folder of '{mod_key}' differs from dist/ ({len(drifted)} file(s): "
+                          f"{', '.join(drifted[:5])}{'...' if len(drifted) > 5 else ''}); "
+                          f"Steam may have overwritten the Workshop cache — run `dst-debugger hot` or `reload` first",
+                          file=sys.stderr)
+                    return 2
         predicts = [None] if not args.predict else [value == "on" for value in args.predict.split(",")]
         nets = [None] if not args.net else args.net.split(",")
         status_now = {} if args.dry else dbg.status()

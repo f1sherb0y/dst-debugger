@@ -257,12 +257,39 @@ encode_user_path = true
 
 SERVER_MODS_STATE = config.RUN / "server_mods.json"
 SERVER_MODS_DIR = config.SERVER_DIR / "mods"
+CLIENT_MODS_DIR = config.CLIENT_DIR / "mods"
 SERVER_MOD_MARK = ".dst-debugger"      # in a mod folder the rig copied, so it may remove it again
 
 
+def _validate_mod_dir_name(name: str, what: str = "server mod") -> str:
+    if not name or "/" in name or "\\" in name or name in (".", "..") or ".." in name:
+        raise SystemExit(f"{what} '{name}': must be a plain folder name")
+    return name
+
+
+def _server_mod_install_entry(name: str) -> tuple[str, dict]:
+    """Install metadata from debugger.toml's [server_mod_install], by game name or its local_name alias."""
+    installs = CFG.get("server_mod_install", {})
+    if name in installs:
+        entry = installs[name] or {}
+        local_name = entry.get("local_name")
+        if local_name:
+            _validate_mod_dir_name(str(local_name), f"server_mod_install.{name}.local_name")
+            if str(local_name).startswith("workshop-"):
+                raise SystemExit(f"server_mod_install.{name}.local_name '{local_name}': must not start with 'workshop-'")
+            return str(local_name), entry
+        return name, entry
+    for entry in installs.values():
+        if entry and entry.get("local_name") == name:
+            return name, entry
+    return name, {}
+
+
 def _normalize_server_mod(name: str, raw_options: dict | None) -> dict:
+    _validate_mod_dir_name(name)
     options = dict(raw_options or {})
-    source = options.pop("source", None)
+    _, install = _server_mod_install_entry(name)
+    source = options.pop("source", None) or install.get("source")
     if source:
         source = config.path_of(str(source).format(steam_library=config.STEAM_LIBRARY), config.ROOT)
     elif name.startswith("workshop-"):
@@ -271,7 +298,8 @@ def _normalize_server_mod(name: str, raw_options: dict | None) -> dict:
         raise SystemExit(f"server mod '{name}': not a Workshop mod, give its folder as \"source\"")
     # options whose name starts with "_" are the rig's own, not the mod's
     flags = {key: options.pop(key) for key in [k for k in options if k.startswith("_")]}
-    return {"source": source, "options": options, "server_only": bool(flags.get("_server_only"))}
+    server_only = bool(flags["_server_only"]) if "_server_only" in flags else bool(install.get("server_only"))
+    return {"source": source, "options": options, "server_only": server_only}
 
 
 def server_mods() -> dict[str, dict]:
@@ -291,11 +319,23 @@ def server_mods() -> dict[str, dict]:
 
 
 def server_mods_switch(name: str, on: bool, options: dict | None = None) -> None:
+    _validate_mod_dir_name(name)
+    resolved_name, install = _server_mod_install_entry(name)
     try:
         state = json.loads(SERVER_MODS_STATE.read_text())
     except (OSError, ValueError):
         state = {}
-    state[name] = dict(options or {}) if on else None
+    if on:
+        spec = dict(options or {})
+        if "source" not in spec and install.get("source"):
+            spec["source"] = install["source"]
+        if "_server_only" not in spec and install.get("server_only"):
+            spec["_server_only"] = True
+        state[resolved_name] = spec
+    else:
+        state[resolved_name] = None
+        if resolved_name != name:
+            state[name] = None
     SERVER_MODS_STATE.parent.mkdir(parents=True, exist_ok=True)
     SERVER_MODS_STATE.write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
 
@@ -310,13 +350,13 @@ def server_mods_named(wanted) -> dict:
     for name, options in wanted.items():
         if not re.fullmatch(r"workshop-\d+", name):
             raise SystemExit(f"server mod '{name}': name it as the game does, workshop-<id>")
-        install = CFG.get("server_mod_install", {}).get(name, {})
+        resolved_name, install = _server_mod_install_entry(name)
         spec = dict(options or {})
         if install.get("source"):
             spec["source"] = install["source"]
         if install.get("server_only"):
             spec["_server_only"] = True
-        found[name] = spec
+        found[resolved_name] = spec
     return found
 
 
@@ -378,18 +418,41 @@ def copy_mod(source: Path, target: Path, server_only: bool = False) -> None:
                           "all_clients_require_mod = false\nclient_only_mod = false\n")
 
 
-def install_server_mods() -> list[str]:
-    """Copy the server mods where the dedicated server loads mods from, remove
-    the copies of mods switched off, and write modoverrides.lua."""
-    mods = server_mods()
-    for entry in SERVER_MODS_DIR.iterdir() if SERVER_MODS_DIR.is_dir() else ():
-        if entry.is_dir() and (entry / SERVER_MOD_MARK).exists() and entry.name not in mods:
+def _prune_marked_mods(directory: Path, keep_names: set[str]) -> None:
+    if not directory.is_dir():
+        return
+    for entry in directory.iterdir():
+        if entry.is_dir() and (entry / SERVER_MOD_MARK).exists() and entry.name not in keep_names:
             shutil.rmtree(entry)
+
+
+def install_server_mods() -> list[str]:
+    """Copy the server mods where the dedicated server (and clients, when needed)
+    load mods from, remove copies of mods switched off, and write modoverrides.lua."""
+    mods = server_mods()
+    _prune_marked_mods(SERVER_MODS_DIR, set(mods))
+    # Client 1 loads non-workshop local mods from its own mods/ folder (unsubscribed workshop-*
+    # folders are hidden by Steam, so local_name / plain folder names are copied here).
+    client_local_mods = {
+        name for name, spec in mods.items()
+        if not spec["server_only"] and not name.startswith("workshop-")
+    }
+    _prune_marked_mods(CLIENT_MODS_DIR, client_local_mods)
+    extra_workshop_ids = {
+        name[len("workshop-"):] for name, spec in mods.items()
+        if not spec["server_only"] and name.startswith("workshop-")
+    }
+    for index in extra_clients_prepared():
+        _prune_marked_mods(emu_game_dir(index) / "mods", client_local_mods)
+        _prune_marked_mods(emu_game_dir(index) / "bin64" / "steam_settings" / "mods", extra_workshop_ids)
+
     for name, spec in mods.items():
         copy_mod(spec["source"], SERVER_MODS_DIR / name, spec["server_only"])
+        if name in client_local_mods and CLIENT_MODS_DIR.is_dir():
+            copy_mod(spec["source"], CLIENT_MODS_DIR / name)
         # every client needs it (a client of an offline server cannot download
         # it); the extra clients get theirs where the emulator serves
-        # subscribed items, and take a new one at their next start
+        # subscribed items (or mods/ for local mods), and take a new one at their next start
         for index in extra_clients_prepared():
             target = emu_mod_dir(index, {"modname": name})
             if spec["server_only"]:

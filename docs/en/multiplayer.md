@@ -46,7 +46,15 @@ source = "~/dst-servermods/workshop-1234567890"
 server_only = true
 ```
 
-You can download without subscribing via `steamcmd +login anonymous +workshop_download_item 322330 <id> +quit`.
+For unsubscribed Workshop mods that also run client code (`all_clients_require_mod = true`), Steam hides unsubscribed `workshop-*` folders on client 1. Set `local_name` (a plain folder name without `workshop-`) so the rig copies it to the server and all clients under that name and cleans it up when switched off:
+
+```toml
+[server_mod_install."workshop-1234567890"]
+source = "~/dst-servermods/1234567890"
+local_name = "my_test_mod"
+```
+
+You can download without subscribing via `steamcmd +login anonymous +workshop_download_item 322330 <id> +quit`, or enable a local folder directly with `dstd server mods on <local_name> source=<dir>`.
 
 In scenarios:
 

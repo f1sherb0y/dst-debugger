@@ -46,7 +46,15 @@ source = "~/dst-servermods/workshop-1234567890"
 server_only = true
 ```
 
-也可用 `steamcmd +login anonymous +workshop_download_item 322330 <id> +quit` 免订阅下载。
+若未订阅的创意工坊模组同时包含客户端代码（`all_clients_require_mod = true`），由于 Steam 会隐藏未订阅的 `workshop-*` 目录，可配置 `local_name`（非 `workshop-` 开头的普通目录名），工具会以本地模组名同步到服务器及全部客户端，关闭时自动清理：
+
+```toml
+[server_mod_install."workshop-1234567890"]
+source = "~/dst-servermods/1234567890"
+local_name = "my_test_mod"
+```
+
+也可用 `steamcmd +login anonymous +workshop_download_item 322330 <id> +quit` 免订阅下载，或直接用 `dstd server mods on <local_name> source=<dir>` 启用本地模组。
 
 场景中的模组配置：
 

@@ -233,6 +233,11 @@ def cmd_status(args) -> int:
     say(f"want    " + (f"host={host.get('name')!r}" if host
                        else f"connect={target['ip'] + ':' + str(target['port']) if target else 'no'}")
         + f" character={status['want'].get('character')}")
+    for mod_name in config.mod_names():
+        drifted = mods.deploy_drift(config.mod(mod_name))
+        if drifted:
+            say(f"mod     {mod_name}  !! deploy differs from dist ({len(drifted)} file(s); Steam overwrite?) "
+                f"— run `dst-debugger hot` or `reload`")
     if args.json:
         say(json.dumps(status, indent=1, ensure_ascii=False))
     return 0
