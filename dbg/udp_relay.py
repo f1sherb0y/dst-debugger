@@ -37,6 +37,7 @@ STALL = 0.25                # ... and a wake-up this late is written down
 
 IDLE_TIMEOUT = 60.0
 GC_INTERVAL = 10.0
+MAX_OPENING_PACKETS = 256
 
 
 class ClientLink(asyncio.DatagramProtocol):
@@ -51,6 +52,11 @@ class ClientLink(asyncio.DatagramProtocol):
         self.last = time.monotonic()
         self.relay.public.sendto(data, self.client_addr)
 
+    def connection_lost(self, exc):
+        entry = self.relay.links.get(self.client_addr)
+        if entry is not None and entry[1] is self:
+            del self.relay.links[self.client_addr]
+
 
 class Relay(asyncio.DatagramProtocol):
     """Public socket on one address; spawns one ClientLink per new client address."""
@@ -60,6 +66,7 @@ class Relay(asyncio.DatagramProtocol):
         self.target = target            # (host, port)
         self.links = {}                 # client addr -> (transport, link)
         self.opening = {}               # client addr -> packets that arrived before its link was up
+        self.tasks = set()              # strong refs to in-flight _open tasks
         self.public = None
         self.loop = asyncio.get_running_loop()
 
@@ -73,17 +80,26 @@ class Relay(asyncio.DatagramProtocol):
             link.last = time.monotonic()
             transport.sendto(data)
         elif addr in self.opening:
-            self.opening[addr].append(data)
+            queued = self.opening[addr]
+            if len(queued) < MAX_OPENING_PACKETS:
+                queued.append(data)
         else:
             self.opening[addr] = [data]
-            self.loop.create_task(self._open(addr))
+            task = self.loop.create_task(self._open(addr))
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
 
     async def _open(self, addr):
         link = ClientLink(self, addr)
-        transport, _ = await self.loop.create_datagram_endpoint(
-            lambda: link, local_addr=(self.host, 0), remote_addr=self.target)
+        try:
+            transport, _ = await self.loop.create_datagram_endpoint(
+                lambda: link, local_addr=(self.host, 0), remote_addr=self.target)
+        except OSError as exc:
+            self.opening.pop(addr, None)
+            print(f"udp_relay: failed to open link for {addr}: {exc}", flush=True)
+            return
         self.links[addr] = (transport, link)
-        for data in self.opening.pop(addr):
+        for data in self.opening.pop(addr, ()):
             transport.sendto(data)
 
     def gc(self, now):
@@ -128,7 +144,8 @@ async def main():
             relays.append(relay)
         print(f"udp_relay: {','.join(hosts)} port {listen_port} <-> {target_host}:{target_port}", flush=True)
     lock_memory()
-    loop.create_task(watch())
+    watch_task = loop.create_task(watch())
+    _ = watch_task
     while True:
         await asyncio.sleep(GC_INTERVAL)
         now = time.monotonic()

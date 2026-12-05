@@ -95,6 +95,17 @@ local function now() return dbg.clock() end
 
 dbg.boot = dbg.boot or string.format("%s-%d-%d", ROLE, os.time(), math.floor(os.clock() * 1000) % 100000)
 local QUERY = "?role=" .. ROLE .. "&boot=" .. dbg.boot
+local has_ipc = type(TheSim.GetPersistentString) == "function"
+    and type(TheSim.SetPersistentString) == "function"
+dbg.ipc_tag = dbg.ipc_tag or string.gsub(dbg.boot, "[^%w]", "_")
+dbg.ipc_seq = dbg.ipc_seq or 1
+local function ipc_announce()
+    if has_ipc then
+        pcall(TheSim.SetPersistentString, TheSim, "dstd_h_" .. dbg.ipc_tag,
+            dbg.boot .. "\n" .. tostring(dbg.ipc_seq) .. "\nipc2", false)
+    end
+end
+ipc_announce()
 
 --------------------------------------------------------------------------
 -- JSON encoding (values travel one way only: game -> daemon)
@@ -200,10 +211,13 @@ if dbg.state == nil then
 end
 
 local sent_state = nil
+local acked_state = nil
+dbg.state_seq = dbg.state_seq or 0
 local function state_json()
     local ok, value = pcall(dbg.state)
     if not ok or type(value) ~= "table" then value = { phase = "error", error = tostring(value) } end
     value.boot, value.role, value.kernel = dbg.boot, ROLE, dbg.kernel
+    if has_ipc then value.ipc = dbg.ipc_tag end
     if dbg.crashes > 0 then
         value.crashes = dbg.crashes
         value.crash = string.match(tostring(dbg.last_crash), "^[^\n]*")
@@ -256,8 +270,10 @@ local function clock_edge()
     edge_second, edge_clock = second, clock
 end
 
-local function post(path, body, cb)
+local function post(path, body, cb, extra)
     local url = URL .. path .. QUERY .. "&v=2&ce=" .. dbg.clock_epoch .. "&now=" .. string.format("%.1f", now())
+    if has_ipc then url = url .. "&iseq=" .. tostring(dbg.ipc_seq or 1) end
+    if extra ~= nil then url = url .. extra end
     if clock_lo ~= nil then url = url .. "&lo=" .. string.format("%.1f", clock_lo) end
     if clock_hi ~= nil then url = url .. "&hi=" .. string.format("%.1f", clock_hi) end
     clock_lo, clock_hi = nil, nil
@@ -297,14 +313,18 @@ local function flush()
         parts[#parts + 1] = ',"results":[' .. table.concat(my_results, ",") .. "]"
     end
     if send_state then
-        parts[#parts + 1] = ',"state":' .. state
+        dbg.state_seq = dbg.state_seq + 1
+        parts[#parts + 1] = ',"state_seq":' .. tostring(dbg.state_seq) .. ',"state":' .. state
         sent_state = state
     end
     parts[#parts + 1] = "}"
     inflight = inflight + 1
     post("/g/push", table.concat(parts), function(_, ok, status)
         inflight = inflight - 1
-        if ok and status == 200 then return end
+        if ok and status == 200 then
+            if send_state then acked_state = state end
+            return
+        end
         --what could not be sent goes back in front; the daemon orders by stamp
         connected = false
         if send_state then sent_state = nil end
@@ -314,6 +334,7 @@ local function flush()
     end)
 end
 dbg.flush = flush
+function dbg.inflight() return inflight end
 
 --------------------------------------------------------------------------
 -- Eval
@@ -349,7 +370,44 @@ local server_env = _G.setmetatable({}, {
     __newindex = function(_, key, value) rawset(_G, key, value) end,
 })
 
-local function finish(id, started, ok, values, out)
+local function ipc_reply(seq, result_json)
+    local my_logs = logs
+    logs = {}
+    local state = state_json()
+    local send_state = state ~= acked_state
+    local parts = { '{"first":', string.format("%.0f", log_serial) }
+    log_serial = log_serial + #my_logs
+    if #my_logs > 0 then
+        local items = {}
+        for i, entry in ipairs(my_logs) do
+            items[i] = "[" .. string.format("%.1f", entry[1]) .. "," .. quote(entry[2]) .. "]"
+        end
+        parts[#parts + 1] = ',"logs":[' .. table.concat(items, ",") .. "]"
+    end
+    parts[#parts + 1] = ',"results":[' .. result_json .. "]"
+    if send_state then
+        dbg.state_seq = dbg.state_seq + 1
+        parts[#parts + 1] = ',"state_seq":' .. tostring(dbg.state_seq) .. ',"state":' .. state
+        sent_state = state
+        acked_state = state
+    end
+    parts[#parts + 1] = ',"clock":{"now":' .. string.format("%.1f", now()) .. ',"ce":' .. tostring(dbg.clock_epoch)
+    if clock_lo ~= nil then parts[#parts + 1] = ',"lo":' .. string.format("%.1f", clock_lo) end
+    if clock_hi ~= nil then parts[#parts + 1] = ',"hi":' .. string.format("%.1f", clock_hi) end
+    clock_lo, clock_hi = nil, nil
+    parts[#parts + 1] = "}}"
+    local payload = table.concat(parts)
+    local framed = tostring(#payload) .. "\n" .. payload
+    local ok = pcall(TheSim.SetPersistentString, TheSim, "dstd_o_" .. dbg.ipc_tag .. "_" .. seq, framed, false)
+    if not ok then
+        if send_state then sent_state = nil acked_state = nil end
+        for i = #my_logs, 1, -1 do table.insert(logs, 1, my_logs[i]) end
+        results[#results + 1] = result_json
+        flush()
+    end
+end
+
+local function finish(id, started, ok, values, out, reply_fn)
     local parts = { '{"id":', quote(id), ',"ok":', ok and "true" or "false",
         ',"ms":', string.format("%.0f", now() - started) }
     if ok then
@@ -365,8 +423,13 @@ local function finish(id, started, ok, values, out)
         parts[#parts + 1] = ',"out":[' .. table.concat(items, ",") .. "]"
     end
     parts[#parts + 1] = "}"
-    results[#results + 1] = table.concat(parts)
-    flush()
+    local result_json = table.concat(parts)
+    if reply_fn ~= nil then
+        reply_fn(result_json)
+    else
+        results[#results + 1] = result_json
+        flush()
+    end
 end
 
 local function traceback(err)
@@ -389,11 +452,11 @@ function dbg.defer(start)
     return { __dst_debugger_deferred = true, start = start }
 end
 
-local function run(id, code)
+local function run(id, code, reply_fn)
     local started = now()
     local fn, err = _G.loadstring("return " .. code, "=eval")
     if not fn then fn, err = _G.loadstring(code, "=eval") end
-    if not fn then return finish(id, started, false, { n = 1, err }) end
+    if not fn then return finish(id, started, false, { n = 1, err }, nil, reply_fn) end
     _G.setfenv(fn, string.sub(id, 1, 2) == "S!" and server_env or env)
     capture = {}
     local packed = pack(_G.xpcall(fn, traceback))
@@ -407,18 +470,43 @@ local function run(id, code)
         local function resolve(ok2, ...)
             if done then return end
             done = true
-            finish(id, started, ok2, pack(...), out)
+            finish(id, started, ok2, pack(...), out, reply_fn)
         end
         local ok3, err3 = _G.xpcall(function() ret[1].start(resolve) end, traceback)
         if not ok3 then resolve(false, err3) end
         return
     end
-    finish(id, started, ok, ret, out)
+    finish(id, started, ok, ret, out, reply_fn)
 end
 
-function dbg.run(id, code)
-    local ok, err = pcall(run, id, code)
-    if not ok then finish(id, now(), false, { n = 1, "kernel error: " .. tostring(err) }) end
+function dbg.run(id, code, reply_fn)
+    local ok, err = pcall(run, id, code, reply_fn)
+    if not ok then finish(id, now(), false, { n = 1, "kernel error: " .. tostring(err) }, nil, reply_fn) end
+end
+
+local function ipc_poll()
+    if not has_ipc then return end
+    for _ = 1, 4 do
+        local seq = dbg.ipc_seq
+        local name = "dstd_i_" .. dbg.ipc_tag .. "_" .. seq
+        local body = nil
+        TheSim:GetPersistentString(name, function(ok, data)
+            if ok then body = data end
+        end)
+        if body == nil then return end
+        dbg.ipc_seq = seq + 1
+        if type(TheSim.ErasePersistentString) == "function" then
+            pcall(TheSim.ErasePersistentString, TheSim, name)
+        end
+        if #body > 0 then
+            local cmd_id, code = string.match(body, "^([^\n]*)\n(.*)$")
+            if cmd_id ~= nil then
+                dbg.run(cmd_id, code, function(result_json)
+                    ipc_reply(seq, result_json)
+                end)
+            end
+        end
+    end
 end
 
 --------------------------------------------------------------------------
@@ -432,9 +520,12 @@ local RETRY_S = 2
 
 local poll
 poll = function()
+    if not connected then ipc_announce() end
     poll_started = os.time()
     poll_serial = poll_serial + 1
     local serial = poll_serial
+    dbg.state_seq = dbg.state_seq + 1
+    local poll_sseq = dbg.state_seq
     post("/g/poll", state_json(), function(body, ok, status)
         local command_id, code
         if ok and status == 200 and body ~= nil and #body > 0 then
@@ -455,7 +546,7 @@ poll = function()
             connected = false
             retry_at = os.time() + RETRY_S
         end
-    end)
+    end, "&sseq=" .. tostring(poll_sseq))
 end
 
 local function housekeeping()
@@ -614,6 +705,7 @@ local function heartbeat()
             end
         end
     end
+    pcall(ipc_poll)
     if frame % 4 == 0 then
         local ok, err = pcall(housekeeping)
         if not ok then dbg.last_error = tostring(err) end
@@ -659,24 +751,29 @@ if string.sub(ROLE, 1, 6) == "client" then
             if ok and dbg.shard_relay == nil then dbg.shard_relay = parse(text) end
         end)
     end
+    dbg.migrate_fn = function(orig, ip, port, ...)
+        local relay = dbg.shard_relay
+        local through = relay ~= nil and relay.ip == ip and relay.ports[tonumber(port) or -1] or nil
+        if through ~= nil then
+            dbg.log(string.format("[dst-debugger] shard change: %s:%s -> the relay's port %d",
+                tostring(ip), tostring(port), through))
+            port = through
+        else
+            dbg.log(string.format("[dst-debugger] shard change: %s:%s (%s)", tostring(ip), tostring(port),
+                relay == nil and "no relay" or relay.ip ~= ip and "not the relay's address"
+                or "a port the relay does not know"))
+        end
+        pcall(dbg.flush)    --(this Lua state ends with the call below)
+        return orig(ip, port, ...)
+    end
     local function hook_migrate()
-        local current = rawget(_G, "MigrateToServer")
-        if current == nil or current == dbg.migrate_hook then return current ~= nil end
-        dbg.real_migrate = current
+        if dbg.migrate_hook ~= nil then return true end
+        local orig = rawget(_G, "MigrateToServer")
+        if orig == nil then return false end
         dbg.migrate_hook = function(ip, port, ...)
-            local relay = dbg.shard_relay
-            local through = relay ~= nil and relay.ip == ip and relay.ports[tonumber(port) or -1] or nil
-            if through ~= nil then
-                dbg.log(string.format("[dst-debugger] shard change: %s:%s -> the relay's port %d",
-                    tostring(ip), tostring(port), through))
-                port = through
-            else
-                dbg.log(string.format("[dst-debugger] shard change: %s:%s (%s)", tostring(ip), tostring(port),
-                    relay == nil and "no relay" or relay.ip ~= ip and "not the relay's address"
-                    or "a port the relay does not know"))
-            end
-            pcall(dbg.flush)    --(this Lua state ends with the call below)
-            return dbg.real_migrate(ip, port, ...)
+            local fn = dbg.migrate_fn
+            if fn ~= nil then return fn(orig, ip, port, ...) end
+            return orig(ip, port, ...)
         end
         rawset(_G, "MigrateToServer", dbg.migrate_hook)
         return true

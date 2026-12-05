@@ -2,6 +2,7 @@
 the dedicated server (tmux), the daemon (tmux) and the game client (Steam)."""
 from __future__ import annotations
 
+import collections
 import ipaddress
 import json
 import os
@@ -24,7 +25,7 @@ SESSION = CFG["tmux_session"]
 # command line merely mentions the pattern.
 SERVER_COMM = "dontstarve_dedi"
 CLIENT_COMM = "dontstarve_stea"
-RELAY_PATTERN = r"^python3 \S*/udp_relay\.py "
+RELAY_PID = config.RUN / "relay.pid"
 DAEMON_PID = config.RUN / "daemon.pid"
 BOOT_BEGIN = "-- >>> dst-debugger bootstrap (managed by `dst-debugger install`; `dst-debugger uninstall` removes it) >>>"
 BOOT_END = "-- <<< dst-debugger bootstrap <<<"
@@ -42,6 +43,17 @@ def ok(cmd: str) -> bool:
 
 def out(cmd: str) -> str:
     return sh(cmd, check=False).stdout or ""
+
+
+def tail_file(path: Path, n: int) -> str:
+    """Last `n` lines of a text file, read in Python without spawning a shell."""
+    if n <= 0:
+        return ""
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            return "".join(collections.deque(handle, maxlen=n))
+    except OSError:
+        return ""
 
 
 def load_state() -> dict:
@@ -248,6 +260,20 @@ SERVER_MODS_DIR = config.SERVER_DIR / "mods"
 SERVER_MOD_MARK = ".dst-debugger"      # in a mod folder the rig copied, so it may remove it again
 
 
+def _normalize_server_mod(name: str, raw_options: dict | None) -> dict:
+    options = dict(raw_options or {})
+    source = options.pop("source", None)
+    if source:
+        source = config.path_of(str(source).format(steam_library=config.STEAM_LIBRARY), config.ROOT)
+    elif name.startswith("workshop-"):
+        source = config.STEAMAPPS / "workshop" / "content" / "322330" / name[len("workshop-"):]
+    else:
+        raise SystemExit(f"server mod '{name}': not a Workshop mod, give its folder as \"source\"")
+    # options whose name starts with "_" are the rig's own, not the mod's
+    flags = {key: options.pop(key) for key in [k for k in options if k.startswith("_")]}
+    return {"source": source, "options": options, "server_only": bool(flags.get("_server_only"))}
+
+
 def server_mods() -> dict[str, dict]:
     """modname -> {"source": Path, "options": {...}}: debugger.toml's
     server_mods, then what `server mods on|off` switched."""
@@ -261,19 +287,7 @@ def server_mods() -> dict[str, dict]:
             wanted.pop(name, None)
         else:
             wanted[name] = dict(options)
-    found = {}
-    for name, options in wanted.items():
-        source = options.pop("source", None)
-        if source:
-            source = config.path_of(str(source).format(steam_library=config.STEAM_LIBRARY), config.ROOT)
-        elif name.startswith("workshop-"):
-            source = config.STEAMAPPS / "workshop" / "content" / "322330" / name[len("workshop-"):]
-        else:
-            raise SystemExit(f"server mod '{name}': not a Workshop mod, give its folder as \"source\"")
-        # options whose name starts with "_" are the rig's own, not the mod's
-        flags = {key: options.pop(key) for key in [k for k in options if k.startswith("_")]}
-        found[name] = {"source": source, "options": options, "server_only": bool(flags.get("_server_only"))}
-    return found
+    return {name: _normalize_server_mod(name, options) for name, options in wanted.items()}
 
 
 def server_mods_switch(name: str, on: bool, options: dict | None = None) -> None:
@@ -294,7 +308,7 @@ def server_mods_named(wanted) -> dict:
         wanted = {name: {} for name in wanted}
     found = {}
     for name, options in wanted.items():
-        if not name.startswith("workshop-"):
+        if not re.fullmatch(r"workshop-\d+", name):
             raise SystemExit(f"server mod '{name}': name it as the game does, workshop-<id>")
         install = CFG.get("server_mod_install", {}).get(name, {})
         spec = dict(options or {})
@@ -308,10 +322,15 @@ def server_mods_named(wanted) -> dict:
 
 def server_mods_set(wanted: dict) -> bool:
     """Exactly these mods on the server from its next start (everything else off). False: it is so already."""
-    if set(server_mods()) == set(wanted):
+    current = server_mods()
+    desired = {name: _normalize_server_mod(name, options) for name, options in wanted.items()}
+    if current == desired:
         return False
-    state = {name: None for name in server_mods()}
-    state.update({name: dict(options) for name, options in wanted.items()})
+    # Seed tombstones from debugger.toml as well as currently enabled mods so switching from {} to
+    # {"workshop-222": {}} never silently re-enables mods configured in debugger.toml.
+    tombstones = set(CFG.get("server_mods", {})) | set(current)
+    state = {name: None for name in tombstones}
+    state.update({name: dict(options or {}) for name, options in wanted.items()})
     SERVER_MODS_STATE.parent.mkdir(parents=True, exist_ok=True)
     SERVER_MODS_STATE.write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
     install_server_mods()
@@ -349,7 +368,12 @@ def copy_mod(source: Path, target: Path, server_only: bool = False) -> None:
         # A mod whose code runs on the server only but which says every client must have it: the server's
         # copy says it need not, so that a client that is not subscribed to it can join the offline server.
         # Nothing else of the mod is touched.
-        with (target / "modinfo.lua").open("a", encoding="utf-8") as modinfo:
+        modinfo_path = target / "modinfo.lua"
+        if modinfo_path.is_symlink():
+            content = modinfo_path.read_text(encoding="utf-8")
+            modinfo_path.unlink()
+            modinfo_path.write_text(content, encoding="utf-8")
+        with modinfo_path.open("a", encoding="utf-8") as modinfo:
             modinfo.write("\n-- dst-debugger (_server_only): clients of the rig need not have this mod\n"
                           "all_clients_require_mod = false\nclient_only_mod = false\n")
 
@@ -395,8 +419,24 @@ def install() -> list[str]:
 
 
 def uninstall() -> list[str]:
-    return [f"removed stub from {path}" for path in list(stub_paths().values()) + host_stub_paths()
-            if path is not None and remove_stub(path)]
+    removed = [f"removed stub from {path}" for path in list(stub_paths().values()) + host_stub_paths()
+               if path is not None and remove_stub(path)]
+    # Remove any leftover fast-IPC persistent-string files
+    ipc_dirs = [config.SHARD_DIR / "save", config.CAVES_DIR / "save"]
+    user_dir = config.client_user_dir()
+    if user_dir is not None:
+        ipc_dirs.append(user_dir / "client_save")
+        for index in extra_clients_prepared():
+            ipc_dirs.append(extra_user_dir(index) / "client_save")
+    for folder in ipc_dirs:
+        if folder.is_dir():
+            for pattern in ("dstd_i_*", "dstd_o_*", "dstd_h_*", ".dstd_tmp_*"):
+                for entry in folder.glob(pattern):
+                    try:
+                        entry.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+    return removed
 
 
 # ---- network ----------------------------------------------------------------
@@ -421,7 +461,7 @@ def netns_exists() -> bool:
 
 def ns_batch(tool: str, lines: list[str]) -> None:
     """Several `ip` or `tc` commands in the namespace for the price of one sudo."""
-    done = subprocess.run(f"sudo ip netns exec {NETNS} {tool} -batch -", shell=True, text=True,
+    done = subprocess.run(["sudo", "ip", "netns", "exec", NETNS, tool, "-batch", "-"], text=True,
                           input="\n".join(lines) + "\n", stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if done.returncode != 0:
         raise SystemExit(f"{tool} in netns {NETNS} failed: {done.stdout.strip()}\n  " + "\n  ".join(lines))
@@ -453,19 +493,20 @@ def band_rule(index: int, rule: str | None) -> str:
 
 def net_ensure() -> None:
     """The namespace, one address per client in it, and one netem band per address."""
+    qns = shlex.quote(NETNS)
     if not netns_exists():
-        sh(f"sudo ip netns add {NETNS}")
+        sh(f"sudo ip netns add {qns}")
         sh(f"sudo ip link add {VETH_HOST} type veth peer name {VETH_NS}")
-        sh(f"sudo ip link set {VETH_NS} netns {NETNS}")
+        sh(f"sudo ip link set {VETH_NS} netns {qns}")
         sh(f"sudo ip addr add {CFG['host_ip']}/24 dev {VETH_HOST}")
         sh(f"sudo ip link set {VETH_HOST} up")
         ns_batch("ip", [f"addr add {client_ip(1)}/24 dev {VETH_NS}", f"link set {VETH_NS} up", "link set lo up"])
-    have = out(f"sudo ip netns exec {NETNS} ip -o -4 addr show dev {VETH_NS}")
+    have = out(f"sudo ip netns exec {qns} ip -o -4 addr show dev {VETH_NS}")
     missing = [client_ip(i) for i in range(2, MAX_CLIENTS + 1) if f" {client_ip(i)}/" not in have]
     if missing:
         ns_batch("ip", [f"addr add {ip}/24 dev {VETH_NS}" for ip in missing])
     if "qdisc prio 1: " not in net_show():
-        sh(f"sudo ip netns exec {NETNS} tc qdisc del dev {VETH_NS} root", check=False)
+        sh(f"sudo ip netns exec {qns} tc qdisc del dev {VETH_NS} root", check=False)
         lines = [f"qdisc add dev {VETH_NS} root handle 1: prio bands {MAX_CLIENTS + 1} priomap " + " ".join("0" * 16)]
         for index in range(1, MAX_CLIENTS + 1):
             lines.append(band_rule(index, None))
@@ -509,13 +550,13 @@ def net_down() -> None:
     """Remove the namespace; the profiles stay for the next `up`."""
     relay_stop()
     if netns_exists():
-        sh(f"sudo ip netns del {NETNS}", check=False)
+        sh(f"sudo ip netns del {shlex.quote(NETNS)}", check=False)
 
 
 def net_show() -> str:
     if not netns_exists():
         return "netns absent"
-    return out(f"sudo ip netns exec {NETNS} tc qdisc show dev {VETH_NS}").strip()
+    return out(f"sudo ip netns exec {shlex.quote(NETNS)} tc qdisc show dev {VETH_NS}").strip()
 
 
 def relay_hosts() -> str:
@@ -529,10 +570,45 @@ def relay_ports() -> str:
             f"{CFG['caves_expose_port']} {CFG['caves_port']}")
 
 
+def _relay_argv(pid: int) -> list[str] | None:
+    try:
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "replace").split("\0")
+    except OSError:
+        return None
+    while argv and argv[-1] == "":
+        argv.pop()
+    if len(argv) >= 2 and Path(argv[0]).name.startswith("python") and Path(argv[1]).name == "udp_relay.py":
+        return argv
+    return None
+
+
+def _relay_entries() -> list[tuple[int, list[str]]]:
+    """Running udp_relay.py processes as (pid, argv), matching by argv[1] so paths with spaces work."""
+    found: dict[int, list[str]] = {}
+    candidates: list[int] = []
+    try:
+        for line in RELAY_PID.read_text().split():
+            candidates.append(int(line))
+    except (OSError, ValueError):
+        pass
+    for raw_pid in out("pgrep -f 'udp_relay\\.py'").split():
+        try:
+            candidates.append(int(raw_pid))
+        except ValueError:
+            pass
+    for pid in candidates:
+        if pid in found:
+            continue
+        argv = _relay_argv(pid)
+        if argv is not None:
+            found[pid] = argv
+    return list(found.items())
+
+
 def relay_running(current: bool = False) -> bool:
     """current: and it serves every client address and every shard (an older one did not)."""
-    lines = out(f"pgrep -af '{RELAY_PATTERN}'").splitlines()
-    return any(not current or line.rstrip().endswith(f" {relay_hosts()} {relay_ports()}") for line in lines)
+    expected = [relay_hosts(), *relay_ports().split()]
+    return any(not current or argv[2:] == expected for _, argv in _relay_entries())
 
 
 def relay_start() -> bool:
@@ -543,43 +619,68 @@ def relay_start() -> bool:
     config.RUN.mkdir(exist_ok=True)
     relay = Path(__file__).with_name("udp_relay.py")
     log = config.RUN / "relay.log"
-    cmd = f"sudo ip netns exec {NETNS} python3 {shlex.quote(str(relay))} {relay_hosts()} {relay_ports()}"
-    subprocess.Popen(cmd, shell=True, stdout=log.open("a"), stderr=subprocess.STDOUT,
-                     stdin=subprocess.DEVNULL, start_new_session=True)
+    argv = ["sudo", "ip", "netns", "exec", NETNS, "python3", str(relay), relay_hosts(), *relay_ports().split()]
+    with log.open("a") as fp:
+        subprocess.Popen(argv, stdout=fp, stderr=subprocess.STDOUT,
+                         stdin=subprocess.DEVNULL, start_new_session=True)
     for _ in range(30):
-        if relay_running():
+        entries = _relay_entries()
+        if entries:
+            RELAY_PID.write_text("\n".join(str(pid) for pid, _ in entries) + "\n")
             return True
         time.sleep(0.1)
     raise SystemExit(f"relay did not start; see {log}")
 
 
 def relay_stop() -> None:
-    sh(f"sudo pkill -f '{RELAY_PATTERN}'", check=False)
+    pids = {pid for pid, _ in _relay_entries()}
+    if netns_exists():
+        for raw_pid in out(f"sudo ip netns pids {shlex.quote(NETNS)}").split():
+            try:
+                pid = int(raw_pid)
+            except ValueError:
+                continue
+            if _relay_argv(pid) is not None:
+                pids.add(pid)
+    if pids:
+        subprocess.run(["sudo", "kill", *map(str, sorted(pids))], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(20):
         if not relay_running():
+            RELAY_PID.unlink(missing_ok=True)
             return
         time.sleep(0.05)
+    RELAY_PID.unlink(missing_ok=True)
 
 
 # ---- tmux, daemon, server ---------------------------------------------------
 
+def _tmux_session() -> str:
+    return shlex.quote(f"={SESSION}")
+
+
+def _tmux_window(window: str) -> str:
+    return shlex.quote(f"={SESSION}:{window}")
+
+
 def tmux_has(window: str | None = None) -> bool:
-    if not ok(f"tmux has-session -t {SESSION}"):
+    if not ok(f"tmux has-session -t {_tmux_session()}"):
         return False
     if window is None:
         return True
-    return window in out(f"tmux list-windows -t {SESSION} -F '#{{window_name}}'").split()
+    return window in out(f"tmux list-windows -t {_tmux_session()} -F '#{{window_name}}'").split()
 
 
 def tmux_run(window: str, command: str, cwd: Path | None = None) -> None:
     where = f"-c {shlex.quote(str(cwd))}" if cwd else ""
+    qwin = shlex.quote(window)
     if not tmux_has():
-        sh(f"tmux new-session -d -s {SESSION} -n {window} {where} {shlex.quote(command)}")
-        sh(f"tmux set-option -t {SESSION} remain-on-exit off", check=False)
+        sh(f"tmux new-session -d -s {shlex.quote(SESSION)} -n {qwin} {where} {shlex.quote(command)}")
+        sh(f"tmux set-option -t {_tmux_session()} remain-on-exit off", check=False)
     else:
         if tmux_has(window):
-            sh(f"tmux kill-window -t {SESSION}:{window}", check=False)
-        sh(f"tmux new-window -d -t {SESSION} -n {window} {where} {shlex.quote(command)}")
+            sh(f"tmux kill-window -t {_tmux_window(window)}", check=False)
+        sh(f"tmux new-window -d -t {_tmux_session()} -n {qwin} {where} {shlex.quote(command)}")
 
 
 def daemon_start(dbg) -> bool:
@@ -607,7 +708,7 @@ def daemon_stop() -> None:
     except (OSError, ValueError):
         pass
     if tmux_has("daemon"):
-        sh(f"tmux kill-window -t {SESSION}:daemon", check=False)
+        sh(f"tmux kill-window -t {_tmux_window('daemon')}", check=False)
 
 
 def shard_pids(shard: str | None = None) -> list[int]:
@@ -629,6 +730,23 @@ def server_running() -> bool:
 
 def caves_running() -> bool:
     return shard_running("Caves")
+
+
+def clear_shard_savelocations() -> int:
+    """Remove per-player shard savelocation markers in the rig's own dedicated Master save so
+    `up` (surface-only) works cleanly after a previous `up --caves` + `down` left a player saved
+    in shard 2 (Caves), which would otherwise reject joins with ID_DST_USER_CONNECTION_FAILED."""
+    removed = 0
+    session_root = config.SHARD_DIR / "save" / "session"
+    if not session_root.is_dir():
+        return 0
+    for marker in session_root.glob("*/*/savelocation"):
+        try:
+            marker.unlink()
+            removed += 1
+        except OSError:
+            pass
+    return removed
 
 
 def shard_start(shard: str, window: str, port: int) -> None:
@@ -659,8 +777,8 @@ def caves_start() -> None:
 
 def server_send(line: str) -> None:
     """Type a line into the dedicated server's stdin console."""
-    sh(f"tmux send-keys -t {SESSION}:server -l {shlex.quote(line)}")
-    sh(f"tmux send-keys -t {SESSION}:server Enter")
+    sh(f"tmux send-keys -t {_tmux_window('server')} -l {shlex.quote(line)}")
+    sh(f"tmux send-keys -t {_tmux_window('server')} Enter")
 
 
 def server_kill() -> None:
@@ -675,7 +793,7 @@ def server_kill() -> None:
             time.sleep(0.1)
     for window in ("server", "caves"):
         if tmux_has(window):
-            sh(f"tmux kill-window -t {SESSION}:{window}", check=False)
+            sh(f"tmux kill-window -t {_tmux_window(window)}", check=False)
 
 
 SAVE_SHARD = """
@@ -754,6 +872,13 @@ def client_running(index: int | None = None) -> bool:
 
 
 SLOT_SETTINGS = ("cluster.ini", "modoverrides.lua", "leveldataoverride.lua", "server.ini", "shardindex")
+CLUSTER_DIR = re.compile(r"^Cluster_(\d+)$")
+
+
+def slot_number(folder: Path) -> int | None:
+    """Numeric slot id of a `Cluster_<N>` directory, or None for non-numeric names (e.g. `Cluster_backup`)."""
+    match = CLUSTER_DIR.fullmatch(folder.name)
+    return int(match.group(1)) if match else None
 
 
 def save_slot_marks() -> dict[str, str]:
@@ -772,16 +897,22 @@ def save_slot_marks() -> dict[str, str]:
     return marks
 
 
-def host_slots(name: str) -> list[Path]:
-    """The folders of the first client's save slots whose world has that server name (its cluster.ini).
+def host_slots(name: str, include_cloud: bool = False) -> list[Path]:
+    """The folders of the first client's numeric save slots whose world has that server name (its cluster.ini).
     There is to be one at most: `up --host` refuses to go on with more."""
     user_dir = config.client_user_dir()
     found = []
-    for cluster in sorted(user_dir.glob("Cluster_*")) if user_dir else ():
-        ini = cluster / "cluster.ini"
-        if ini.is_file() and re.search(rf"(?m)^\s*cluster_name\s*=\s*{re.escape(name)}\s*$",
-                                       ini.read_text(errors="replace")):
-            found.append(cluster)
+    if user_dir is None:
+        return found
+    roots = [user_dir] + ([user_dir / "CloudSaves"] if include_cloud else [])
+    for root in roots:
+        for cluster in sorted(root.glob("Cluster_*")):
+            if slot_number(cluster) is None:
+                continue
+            ini = cluster / "cluster.ini"
+            if ini.is_file() and re.search(rf"(?m)^\s*cluster_name\s*=\s*{re.escape(name)}\s*$",
+                                           ini.read_text(errors="replace")):
+                found.append(cluster)
     return found
 
 
@@ -806,12 +937,43 @@ def host_stubs(name: str) -> list[str]:
     return done
 
 
-def changed_save_slots(before: dict[str, str], hosted_slot: int | None) -> list[str]:
+CLOUD_SAVES_SAVE_OFFSET = 100000
+
+
+def _slot_prefixes(slot: int) -> tuple[str, ...]:
+    if slot > CLOUD_SAVES_SAVE_OFFSET:
+        return (f"CloudSaves/Cluster_{slot - CLOUD_SAVES_SAVE_OFFSET}/", f"CloudSaves/Cluster_{slot}/")
+    return (f"Cluster_{slot}/",)
+
+
+def changed_save_slots(before: dict[str, str], hosted_slot: int | None,
+                       after: dict[str, str] | None = None) -> list[str]:
     """The settings files of slots other than the hosted one that are not what they were."""
-    own = f"Cluster_{hosted_slot}/" if hosted_slot is not None else None
-    after = save_slot_marks()
+    prefixes = _slot_prefixes(hosted_slot) if hosted_slot is not None else ()
+    after = save_slot_marks() if after is None else after
     return sorted(path for path in set(before) | set(after)
-                  if before.get(path) != after.get(path) and not (own and path.startswith(own)))
+                  if before.get(path) != after.get(path)
+                  and not any(path.startswith(prefix) for prefix in prefixes))
+
+
+def verify_hosted_slot(before: dict[str, str], slot: int | None, expected_slot: int | None,
+                       after: dict[str, str] | None = None) -> tuple[str | None, list[str]]:
+    """Verify the loaded host slot against pre-host expectations and check every other slot's checksums.
+    Returns (mismatch_reason_or_None, changed_files)."""
+    if slot is None:
+        return "no hosted slot reported", changed_save_slots(before, None, after)
+    if expected_slot is not None:
+        if slot != expected_slot:
+            return (f"expected existing host slot {expected_slot}, but slot {slot} was loaded",
+                    changed_save_slots(before, expected_slot, after))
+        return None, changed_save_slots(before, expected_slot, after)
+    # New world creation: the loaded slot must have had zero pre-existing settings files before hosting.
+    prefixes = _slot_prefixes(slot)
+    preexisting = sorted(path for path in before if any(path.startswith(p) for p in prefixes))
+    if preexisting:
+        return (f"new host world loaded slot {slot} which already existed before hosting",
+                changed_save_slots(before, None, after))
+    return None, changed_save_slots(before, slot, after)
 
 
 def client_start() -> bool:

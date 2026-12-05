@@ -6,7 +6,7 @@
 
 - **OS**: Linux (Wayland or X11; game windows run as X windows under XWayland).
 - **Game**: Steam installation of Don't Starve Together and its Dedicated Server (client may run under Proton; server is native).
-- **Python**: 3.11+, stdlib only (only `python3 -m dbg.obs_overlay` requires `websockets`).
+- **Python**: 3.11+; the core rig uses stdlib only (optional `python3 -m dbg.obs_overlay` requires `websockets`, recommended `>= 14`).
 - **System tools**: `tmux`, `ip`/`tc` (iproute2, with `sudo`), `luac` (Lua 5.1), and `steam` on `PATH`.
 - **Optional**: `xwd` + ImageMagick (`magick`) for screenshots; `wmctrl` + `xrandr` for window layout; `xterm` for the server log window.
 
@@ -27,9 +27,11 @@ cp debugger.example.toml debugger.toml   # edit for your machine
 Steam updates the game client when it is next launched (`dstd client restart` is such a launch); the dedicated server is a Steam app of its own and is updated on Steam's schedule. Until both are on one build the client cannot join: `dstd status` and `dstd up` say `build mismatch`. To update the server at once:
 
 ```sh
-steamcmd +force_install_dir "<library>/steamapps/common/Don't Starve Together Dedicated Server" \
+HOME=/tmp/steamcmd-home steamcmd +force_install_dir "<library>/steamapps/common/Don't Starve Together Dedicated Server" \
          +login anonymous +app_update 343050 +quit
 ```
+
+(Or update it from the Steam client UI; running `steamcmd` with your normal `HOME` on Linux overwrites `~/.local/share/Steam/config/libraryfolders.vdf` and drops secondary Steam libraries until re-added under Steam → Settings → Storage.)
 
 The cluster, its mods and the bootstrap live outside that folder and are kept. What an update changed in the game's rules shows in a diff of `data/databundles/scripts.zip` of the two builds.
 

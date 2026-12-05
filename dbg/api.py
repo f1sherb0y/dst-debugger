@@ -37,13 +37,28 @@ class Debugger:
             conn.request(method, path, body=body)
             response = conn.getresponse()
             data = response.read()
+        except TimeoutError as exc:
+            raise DebuggerError(f"dst-debugger daemon request timed out ({method} {path}): {exc}") from exc
+        except http.client.HTTPException as exc:
+            raise DebuggerError(f"dst-debugger daemon protocol error ({method} {path}): {exc}") from exc
         except (ConnectionError, OSError) as exc:
             raise DaemonDown(f"dst-debugger daemon is not reachable on port {self.port} ({exc}); run `dst-debugger up`") from exc
         finally:
             conn.close()
-        if response.getheader("Content-Type", "").startswith("application/json"):
-            return json.loads(data.decode("utf-8"))
-        return data.decode("utf-8", errors="replace")
+        is_json = response.getheader("Content-Type", "").startswith("application/json")
+        if is_json and data:
+            try:
+                parsed = json.loads(data.decode("utf-8"))
+            except ValueError as exc:
+                raise DebuggerError(f"dst-debugger daemon returned invalid JSON ({method} {path}): {exc}") from exc
+        else:
+            parsed = data.decode("utf-8", errors="replace")
+        if response.status >= 400:
+            if isinstance(parsed, dict) and parsed.get("error"):
+                raise DebuggerError(f"daemon HTTP {response.status}: {parsed['error']}", parsed)
+            text = parsed.strip() if isinstance(parsed, str) else str(parsed)
+            raise DebuggerError(f"daemon HTTP {response.status} ({method} {path}): {text}")
+        return parsed
 
     def alive(self) -> bool:
         try:
@@ -119,9 +134,11 @@ class Debugger:
         self.request("POST", "/note", text)
 
     def logs(self, since: int = 0, mark: str | None = None, grep: str | None = None,
-             role: str | None = None, tail: int | None = None, exclude: str | None = None) -> dict:
+             role: str | None = None, tail: int | None = None, exclude: str | None = None,
+             settled: bool = False) -> dict:
         return self.request("GET", "/logs", query={
-            "since": since, "mark": mark, "grep": grep, "role": role, "tail": tail, "exclude": exclude})
+            "since": since, "mark": mark, "grep": grep, "role": role, "tail": tail, "exclude": exclude,
+            "settled": "1" if settled else None})
 
     def forget(self, role: str) -> None:
         """Tell the daemon an instance was stopped, so its last state is not trusted."""

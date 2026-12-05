@@ -18,6 +18,7 @@ function dbg.player(who)
         for _, player in ipairs(AllPlayers) do
             if player.userid == dbg.first_player then return player end
         end
+        return nil
     end
     if who == nil then return AllPlayers[1] end
     if type(who) == "number" then return AllPlayers[who] end
@@ -62,21 +63,42 @@ function dbg.fmtpos(x, z)
 end
 dbg.round2 = round2
 
--- Re-installable wrappers: installing the same id again first restores the
--- original, so pushing the prelude twice never stacks hooks.
+-- Re-installable wrappers: each id installs one permanent forwarding stub on
+-- owner[key] and swaps only slot.fn on re-hook or unhook, so pushing the
+-- prelude twice never stacks hooks and never clobbers wrappers installed
+-- later by mods or hot-reloads.
 function dbg.hook(owner, key, id, make)
     local slot = dbg.hooks[id]
-    if slot ~= nil then slot.owner[slot.key] = slot.orig end
-    local orig = owner[key]
-    dbg.hooks[id] = { owner = owner, key = key, orig = orig }
-    owner[key] = make(orig)
+    if slot ~= nil and (slot.stub == nil or slot.owner ~= owner or slot.key ~= key) then
+        if slot.stub ~= nil then
+            slot.fn = nil
+        elseif slot.owner[slot.key] ~= nil then
+            slot.owner[slot.key] = slot.orig
+        end
+        slot = nil
+    end
+    if slot == nil then
+        local orig = owner[key]
+        slot = { owner = owner, key = key, orig = orig, fn = nil }
+        slot.stub = function(...)
+            local fn = slot.fn
+            if fn ~= nil then return fn(...) end
+            if orig ~= nil then return orig(...) end
+        end
+        dbg.hooks[id] = slot
+        owner[key] = slot.stub
+    end
+    slot.fn = make(slot.orig)
 end
 
 function dbg.unhook(id)
     local slot = dbg.hooks[id]
     if slot ~= nil then
-        slot.owner[slot.key] = slot.orig
-        dbg.hooks[id] = nil
+        slot.fn = nil
+        if slot.stub == nil or slot.owner[slot.key] == slot.stub then
+            slot.owner[slot.key] = slot.orig
+            dbg.hooks[id] = nil
+        end
     end
 end
 
@@ -167,8 +189,8 @@ end
 -- Busy: when was this instance doing what a scenario is about?
 --
 -- dbg.busy_watch(fn) has `fn` asked every frame (guarded); the spans in which it held are kept, and
--- dbg.busy_report() gives them as seconds before now: {{from, to}, ...}. A run sets it to "the mod's queue
--- has jobs" and so learns how much of a scenario's time was the queue working and how much was the rig
+-- dbg.busy_report() gives them as seconds before now: {{from, to}, ...}. A run sets it to the mod's
+-- `busy` predicate and so learns how much of a scenario's time the mod was working and how much was the rig
 -- setting up, waiting and checking.
 local busy = { spans = {} }
 function dbg.busy_watch(fn)

@@ -156,7 +156,8 @@ def cmd_logs(args) -> int:
     since = args.since or 0
     if tail is None and not args.since and not args.mark and not args.all:
         tail = 40
-    data = dbg.logs(since=since, mark=args.mark, grep=args.grep, role=args.role, tail=tail, exclude=args.exclude)
+    data = dbg.logs(since=since, mark=args.mark, grep=args.grep, role=args.role, tail=tail,
+                    exclude=args.exclude, settled=args.follow)
     print_lines(data["lines"])
     last = data["last"]
     if not args.follow:
@@ -164,7 +165,7 @@ def cmd_logs(args) -> int:
     try:
         while True:
             time.sleep(0.25)
-            data = dbg.logs(since=last, grep=args.grep, role=args.role, exclude=args.exclude)
+            data = dbg.logs(since=last, grep=args.grep, role=args.role, exclude=args.exclude, settled=True)
             print_lines(data["lines"])
             last = data["last"]
     except KeyboardInterrupt:
@@ -359,26 +360,56 @@ def wait_for(what: str, check, timeout: float, timer: Timer, refused=None) -> bo
 
 
 def host_refusal(since: int):
-    """What the game answered a hosting attempt with, when it was a dialog instead of a world (the daemon
-    reads such a dialog into the timeline and closes it; after that nothing more happens, and the wait used to
-    run its eight minutes out). Seen: a client the game had logged in offline ("Account Failed: E_INVALID_TOKEN"
-    in its log, after many hours up) cannot go back into a world that was made online."""
+    """What the game answered a hosting attempt with, when it was a dialog or permanent refusal instead of a world."""
+    transient = ("not loaded", "not up yet", "being loaded", "being started already", "child server process")
+
     def look():
-        rows = dbg.logs(since=since, grep=r"\[dst-debugger\] (hosting slot|dismissed dialog: )", role="client")["lines"]
+        rows = dbg.logs(
+            since=since,
+            grep=r"\[dst-debugger\] (hosting slot|dismissed dialog: |cannot host: )",
+            role="client",
+        )["lines"]
         texts = [row[-1] if isinstance(row, (list, tuple)) else str(row) for row in rows]
-        hosting = max((i for i, text in enumerate(texts) if "hosting slot" in text), default=None)
-        if hosting is None:
+        for text in reversed(texts):
+            if "hosting slot" in text:
+                break
+            if "cannot host: " in text:
+                why = text.split("cannot host: ", 1)[1]
+                if not any(part in why for part in transient):
+                    return f"cannot host: {why}"
+        hosting_idx = max((i for i, text in enumerate(texts) if "hosting slot" in text), default=None)
+        if hosting_idx is None:
             return None
-        for text in texts[hosting + 1:]:
+        for text in texts[hosting_idx + 1:]:
             if "dismissed dialog: " in text:
                 said = text.split("dismissed dialog: ", 1)[1]
                 hint = ""
-                if dbg.client("return TheNet:IsOnlineMode()") is False:
-                    hint = (" The game client is offline (its log says why, often `Account Failed: E_INVALID_TOKEN` "
-                            "after many hours up): `dst-debugger client restart`, then again.")
+                try:
+                    if dbg.client("return TheNet:IsOnlineMode()") is False:
+                        hint = (" The game client is offline (its log says why, often `Account Failed: E_INVALID_TOKEN` "
+                                "after many hours up): `dst-debugger client restart`, then again.")
+                except (DebuggerError, DaemonDown):
+                    pass
                 return f"the game answered with a dialog, not a world: {said!r}.{hint}"
         return None
     return look
+
+
+def _session_ready(status: dict, role: str) -> bool:
+    session = (status.get("sessions") or {}).get(role)
+    return bool(session and session.get("alive") and session.get("ready"))
+
+
+def _role_world_ready(role: str) -> bool:
+    status = dbg.status()
+    session = (status.get("sessions") or {}).get(role)
+    return bool(session and session.get("alive") and session.get("ready")
+                and (session.get("state") or {}).get("phase") == "world")
+
+
+def _client_joined_ready() -> bool:
+    status = dbg.status()
+    return bool(status.get("joined")) and _session_ready(status, "client")
 
 
 def on_world() -> dict:
@@ -454,6 +485,22 @@ def up_host(args, timer: Timer) -> int:
         warn(f"✗ {len(several)} save slots are named {name!r} ({', '.join(folder.name for folder in several)}): "
              f"there is to be one. Remove the spare ones first.")
         return 1
+    expected_slot = rig.slot_number(several[0]) if several else None
+    # Never silently kick a player out of their own hosted/joined world without saving.
+    try:
+        st = dbg.status()
+        client = (st.get("sessions") or {}).get("client")
+        if client and client.get("alive") and (client.get("state") or {}).get("phase") == "world":
+            current_name = dbg.client(
+                "return (rawget(_G, 'ShardGameIndex') ~= nil and ShardGameIndex:GetServerData() "
+                "and ShardGameIndex:GetServerData().name) or TheNet:GetServerName() or ''")
+            rig_names = {name, CFG["host_world"], CFG["host_world"] + " caves", CFG["cluster"], "dst-debugger"}
+            if current_name and current_name not in rig_names:
+                warn(f"✗ client is currently in a user world ({current_name!r}); "
+                     f"save and leave it manually before running `up --host`.")
+                return 1
+    except (DebuggerError, DaemonDown):
+        pass
     marks = rig.save_slot_marks()       # the player's own worlds, to see afterwards that none was touched
     refused = host_refusal(dbg.logs(tail=1)["last"])
     # An attempt before that the game answered with a dialog has left its two screens up (the list of worlds
@@ -463,9 +510,10 @@ def up_host(args, timer: Timer) -> int:
         left = dbg.client("""
             if rawget(_G, "TheWorld") ~= nil or not IsInFrontEnd() then return 0 end
             local popped = 0
-            for _ = 1, 3 do
+            for _ = 1, 4 do
                 local name = TheFrontEnd:GetActiveScreen() and TheFrontEnd:GetActiveScreen().name
-                if name ~= "ServerCreationScreen" and name ~= "ServerSlotScreen" then break end
+                if name ~= "ServerCreationScreen" and name ~= "ServerSlotScreen"
+                  and name ~= "PlaystyleSelectScreen" then break end
                 TheFrontEnd:PopScreen()
                 popped = popped + 1
             end
@@ -485,7 +533,7 @@ def up_host(args, timer: Timer) -> int:
         + (", with caves: the game starts two servers for it" if caves else ""))
     if not caves:
         # the first time includes generating the world
-        if not wait_for("client hosting its world", lambda: dbg.status()["joined"] and dbg.session("client")["ready"],
+        if not wait_for("client hosting its world", _client_joined_ready,
                         args.timeout + 300, timer, refused):
             if refused():
                 dbg.want(host=None)     # not asked again and again: the answer will be the same
@@ -495,9 +543,11 @@ def up_host(args, timer: Timer) -> int:
             return 1
         slot = dbg.client("return ShardGameIndex:GetSlot()")
         loaded = dbg.client("return ShardGameIndex:GetServerData().name")
-        touched = rig.changed_save_slots(marks, slot if isinstance(slot, int) else None)
-        if loaded != name or touched:
+        loaded_slot = slot if isinstance(slot, int) else None
+        mismatch, touched = rig.verify_hosted_slot(marks, loaded_slot, expected_slot)
+        if loaded != name or mismatch or touched:
             return leave_unsaved(f"the world loaded is {loaded!r} in slot {slot}"
+                                 + (f" ({mismatch})" if mismatch else "")
                                  + ("; changed settings files: " + ", ".join(touched) if touched else ""))
         say(f"client is hosting slot {slot} ({timer}); no other save slot was touched")
         return 0
@@ -508,7 +558,13 @@ def up_host(args, timer: Timer) -> int:
         return bool(session and session["ready"] and state.get("phase") == "world" and not state.get("mastersim"))
 
     def servers_ready() -> bool:
-        return all(dbg.phase(role) == "world" and dbg.session(role)["ready"] for role in ("server", "caves"))
+        status = dbg.status()
+        sessions = status.get("sessions") or {}
+        return all(
+            (s := sessions.get(role)) is not None and s.get("alive") and s.get("ready")
+            and (s.get("state") or {}).get("phase") == "world"
+            for role in ("server", "caves")
+        )
 
     for attempt in (1, 2):
         # the first time includes generating two worlds
@@ -520,11 +576,12 @@ def up_host(args, timer: Timer) -> int:
             return 1
         loaded = dbg.client("return TheNet:GetServerName()")
         folder = rig.host_slot(name)
-        slot = int(folder.name.split("_")[1]) if folder is not None else None
-        touched = rig.changed_save_slots(marks, slot)
-        if loaded != name or folder is None or touched:
+        slot = rig.slot_number(folder) if folder is not None else None
+        mismatch, touched = rig.verify_hosted_slot(marks, slot, expected_slot)
+        if loaded != name or folder is None or mismatch or touched:
             return leave_unsaved(f"the world joined is {loaded!r}, the slot named {name!r} is "
                                  f"{folder.name if folder else 'not there'}"
+                                 + (f" ({mismatch})" if mismatch else "")
                                  + ("; changed settings files: " + ", ".join(touched) if touched else ""))
         if wait_for("the two servers of the hosted world", servers_ready, 45, timer):
             break
@@ -538,7 +595,8 @@ def up_host(args, timer: Timer) -> int:
         say("the hosted world's servers run without the rig's kernel: leaving and hosting it again ...")
         dbg.call("client", "return dbg.leave()", timeout=5)
         wait_for("client back at the menu", lambda: dbg.phase("client") == "frontend", 60, timer)
-    if not wait_for("client in the caves", lambda: dbg.status()["joined"] and dbg.session("client")["ready"],
+        expected_slot = slot
+    if not wait_for("client in the caves", _client_joined_ready,
                     args.timeout + 120, timer):
         warn("   client: " + (session_line("client", dbg.session("client"))))
         return 1
@@ -575,17 +633,20 @@ def cmd_up(args) -> int:
     if not rig.server_running():
         rig.server_start()
         say("server starting ...")
-    if not wait_for("server world", lambda: dbg.phase("server") == "world" and dbg.session("server")["ready"],
+    if not wait_for("server world", lambda: _role_world_ready("server"),
                     args.timeout, timer):
         warn(f"   look at: tmux attach -t {rig.SESSION}   or   {config.server_log()}")
         return 1
     say(f"server ready ({timer})")
     caves = bool(getattr(args, "caves", False))
+    if not caves and not rig.caves_running():
+        if rig.clear_shard_savelocations():
+            say("cleared stale caves savelocation marker(s) on rig master")
     if caves:
         if not rig.caves_running():
             rig.caves_start()
             say("caves starting (their world is generated the first time) ...")
-        if not wait_for("caves world", lambda: dbg.phase("caves") == "world" and dbg.session("caves")["ready"],
+        if not wait_for("caves world", lambda: _role_world_ready("caves"),
                         args.timeout + 300, timer):
             warn(f"   look at: tmux attach -t {rig.SESSION}   or   {config.caves_log()}")
             return 1
@@ -597,7 +658,7 @@ def cmd_up(args) -> int:
              character=args.character or CFG["character"], on_world=on_world())
     if rig.client_start():
         say("game client launching through Steam ...")
-    if not wait_for("client in world", lambda: dbg.status()["joined"] and dbg.session("client")["ready"],
+    if not wait_for("client in world", _client_joined_ready,
                     args.timeout + 120, timer):
         session = dbg.session("client")
         warn("   client: " + (session_line("client", session)))
@@ -610,12 +671,22 @@ def cmd_up(args) -> int:
 
 
 def cmd_down(args) -> int:
+    stopped_extra = False
     for index in sorted(rig.client_pids()):
         if index > 1:               # the extra clients have nothing to do without the server
             rig.client_stop(index)
             dbg.forget(f"client{index}")
             say(f"client{index}: stopped")
-    rig.layout()                    # the first client gets its own window size back
+            stopped_extra = True
+    if stopped_extra:
+        for _ in range(30):
+            if all(index == 1 for index in rig.client_pids()):
+                break
+            time.sleep(0.1)
+    try:
+        rig.layout()                # the first client gets its own window size back
+    except (SystemExit, OSError):
+        pass
     if dbg.alive():
         status = dbg.status()
         hosted = bool(status.get("hosting"))
@@ -645,7 +716,7 @@ def cmd_down(args) -> int:
     rig.net_down()
     rig.daemon_stop()
     if rig.tmux_has():
-        rig.sh(f"tmux kill-session -t {rig.SESSION}", check=False)
+        rig.sh(f"tmux kill-session -t {shlex.quote('=' + rig.SESSION)}", check=False)
     say("down")
     return 0
 
@@ -664,15 +735,21 @@ def cmd_disconnect(args) -> int:
 def cmd_kernel(args) -> int:
     """Replace the running kernels in place (no restart) and refresh the stubs."""
     rig.install()
-    for role in ("server", "client"):
-        session = dbg.session(role)
-        if not session or not session["alive"]:
-            say(f"{role:7} not connected")
-            continue
-        if session.get("hosted"):
-            say(f"{role:7} is the hosting client")
-            continue
-        result = dbg.eval(role, rig.kernel_loader(role), timeout=5)
+    status = dbg.status()
+    if status.get("hosted") and not status.get("hosting"):
+        host_want = (status.get("want") or {}).get("host") or {}
+        if host_want.get("name"):
+            for line in rig.host_stubs(host_want["name"]):
+                say("install:", line)
+    sessions = status.get("sessions") or {}
+    roles = [role for role, s in sorted(sessions.items()) if s.get("alive") and not s.get("hosted")]
+    if not roles:
+        say("no connected instances")
+    for role in roles:
+        # Route the Master shard explicitly via "master" so Hub.resolve("server")
+        # never redirects it to "caves" when want.shard == "caves".
+        target_role = "master" if role == "server" else role
+        result = dbg.eval(target_role, rig.kernel_loader(role), timeout=5)
         say(f"{role:7} " + str((result.get("values") or [result.get("error")])[0]))
     time.sleep(0.3)
     dbg.push_preludes()
@@ -725,7 +802,7 @@ def cmd_server(args) -> int:
     elif args.action == "send":
         rig.server_send(" ".join(args.text))
     elif args.action == "log":
-        sys.stdout.write(rig.out(f"tail -n {args.n} {config.server_log()}"))
+        sys.stdout.write(rig.tail_file(config.server_log(), args.n))
     elif args.action == "mods":
         return server_mods(args.text)
     elif args.action == "show":
@@ -743,7 +820,7 @@ def server_mods(words: list[str]) -> int:
     asks every client to have it."""
     if words and words[0] in ("on", "off"):
         if len(words) < 2:
-            raise SystemExit("server mods on|off <modname, e.g. workshop-3527639144>")
+            raise SystemExit("server mods on|off <modname, e.g. workshop-1234567890>")
         options = {}
         for word in words[2:]:
             key, _, text = word.partition("=")
@@ -767,7 +844,7 @@ def extra_client(args) -> int:
     role, index = args.client, index_of(args.client)
     if args.action == "log":
         log = rig.extra_user_dir(index).parent / "client_log.txt"
-        sys.stdout.write(rig.out(f"tail -n {args.n} {shlex.quote(str(log))}"))
+        sys.stdout.write(rig.tail_file(log, args.n))
         return 0
     if args.action in ("stop", "kill", "restart"):
         rig.client_stop(index)
@@ -843,9 +920,10 @@ def cmd_client(args) -> int:
         rig.install()
         rig.client_start()
         say("game client relaunching ...")
-        if not dbg.status()["want"].get("connect"):
+        want = dbg.status().get("want") or {}
+        if not want.get("connect") and not want.get("host"):
             return 0
-        if not wait_for("client in world", lambda: dbg.status()["joined"] and dbg.session("client")["ready"],
+        if not wait_for("client in world", _client_joined_ready,
                         240, timer):
             return 1
         say(f"client in world ({timer})")
@@ -864,7 +942,7 @@ def cmd_client(args) -> int:
         rig.client_stop()
         dbg.forget("client")
     elif args.action == "log":
-        sys.stdout.write(rig.out(f"tail -n {args.n} {config.client_log()}"))
+        sys.stdout.write(rig.tail_file(config.client_log(), args.n))
     return 0
 
 

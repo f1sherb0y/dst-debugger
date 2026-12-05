@@ -10,6 +10,7 @@ that walks into new country over a bad link gets from the game itself.
 import time
 
 SECONDS = 60
+HOST = False
 
 FAR = """
 local map = TheWorld.Map

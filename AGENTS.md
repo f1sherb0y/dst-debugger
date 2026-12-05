@@ -152,7 +152,7 @@ run.
   between two calls. `NOT_TIMED` lists helpers left out of `--profile`.
 - **Comments** say why, with the observation that led there. Keep them when
   moving code.
-- **Python**: standard library only, 3.11+, type hints as in the code around.
+- **Python**: 3.11+, type hints as in the code around; third-party libraries are allowed where useful (keep the core rig lightweight and document optional dependencies like `websockets>=14` for `dbg/obs_overlay.py` in `docs/setup.md`).
 
 ## Documentation
 

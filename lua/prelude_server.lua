@@ -94,7 +94,17 @@ function PeriodicSpawner:TrySpawn(...)
 end
 
 -- Things a scenario must never delete.
-local KEEP_PREFABS = { multiplayer_portal = true, multiplayer_portal_moonrock = true, world = true, forest = true }
+local KEEP_PREFABS = {
+    multiplayer_portal = true,
+    multiplayer_portal_moonrock = true,
+    multiplayer_portal_moonrock_constr = true,
+    cave_entrance = true,
+    cave_entrance_open = true,
+    cave_exit = true,
+    world = true,
+    forest = true,
+    cave = true,
+}
 local KEEP_TAGS = { "player", "INLIMBO", "CLASSIFIED" }
 
 -- Remove every entity within `radius` of the player (not the player, not what
@@ -125,10 +135,8 @@ function dbg.clear(radius)
     -- from outside the cleared circle.
     for _, ent in ipairs(TheSim:FindEntities(x, 0, z, 80, {"berrythief"}, {"player", "INLIMBO"})) do
         if ent:IsValid() then
-            -- said in the log: a scenario whose own creatures vanish finds the reason there
-            print(string.format("[dst-debugger] guard: removed %s (%s), %.0f from %s, %.1f s old", dbg.desc(ent),
-                ent:HasTag("hostile") and "hostile" or target ~= nil and "after " .. dbg.desc(target) or "skeleton",
-                math.sqrt(ent:GetDistanceSqToPoint(x, 0, z)), dbg.desc(player), ent:GetTimeAlive()))
+            print(string.format("[dst-debugger] clear: removed %s (berrythief), %.0f from %s, %.1f s old",
+                dbg.desc(ent), math.sqrt(ent:GetDistanceSqToPoint(x, 0, z)), dbg.desc(player), ent:GetTimeAlive()))
             ent:Remove()
             removed = removed + 1
         end
@@ -651,16 +659,6 @@ function dbg.darkness(reset)
             since = dark and GetTime() or nil }
     end
     return out
-end
-
--- With the server mod Upgradeable Chest (workshop-2484725102) a chest is made larger, as a player's upgrade
--- makes it, and how many slots it has then is returned: a scenario puts its item into the last one, a slot
--- only an upgraded chest has. Without the mod: nil, and the scenario is what it was.
-function dbg.upgraded(ent, x, y)
-    local upgrade = ent ~= nil and ent.components.chestupgrade or nil
-    if upgrade == nil then return nil end
-    upgrade:SetChestLv(x or 5, y or 5, 1)
-    return ent.components.container:GetNumSlots()
 end
 
 -- Scenario waits call this every frame, and a search of all entities per

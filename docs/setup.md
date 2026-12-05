@@ -6,7 +6,7 @@
 
 - **系统**：Linux（Wayland 或 X11；游戏在 XWayland 下以 X 窗口运行）。
 - **游戏**：Steam 版《饥荒联机版》及专用服务器（客户端可用 Proton，服务器用原生版）。
-- **Python**：3.11+，无第三方依赖（仅 `python3 -m dbg.obs_overlay` 需要 `websockets`）。
+- **Python**：3.11+，核心工具仅用标准库（可选的 `python3 -m dbg.obs_overlay` 需要 `websockets`，推荐 `websockets >= 14`）。
 - **系统工具**：`tmux`、`ip`/`tc`（iproute2，需 `sudo`）、`luac`（Lua 5.1），且 `steam` 在 `PATH` 中。
 - **可选工具**：截图需 `xwd` + ImageMagick（`magick`）；窗口排布需 `wmctrl` + `xrandr`；服务器日志窗口默认用 `xterm`。
 
@@ -27,9 +27,11 @@ cp debugger.example.toml debugger.toml   # 按本机环境修改
 游戏客户端在下一次启动时由 Steam 更新（`dstd client restart` 就是一次启动）；专用服务器是另一个 Steam 应用，按 Steam 自己的节奏更新。两者版本不一致时客户端进不了服：`dstd status` 和 `dstd up` 会提示 `build mismatch`。立即更新服务器：
 
 ```sh
-steamcmd +force_install_dir "<库>/steamapps/common/Don't Starve Together Dedicated Server" \
+HOME=/tmp/steamcmd-home steamcmd +force_install_dir "<库>/steamapps/common/Don't Starve Together Dedicated Server" \
          +login anonymous +app_update 343050 +quit
 ```
+
+（也可用 Steam 客户端界面更新；若直接以默认 `HOME` 运行 `steamcmd`，Linux 版 `steamcmd` 会覆写 `~/.local/share/Steam/config/libraryfolders.vdf`，导致桌面 Steam 丢失附加库目录，需在设置→存储中重新添加。）
 
 集群、模组和引导脚本都不在该目录下，更新不影响它们。想知道一次更新改了哪些游戏规则，对比两个版本的 `data/databundles/scripts.zip` 即可。
 

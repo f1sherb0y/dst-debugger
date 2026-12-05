@@ -154,16 +154,29 @@ function dbg.press(control, down)
 end
 
 -- A click of a control: pressed, and let go two frames later, timed inside
--- the game. `count` clicks `gap` seconds apart are a double click (an eval
--- takes about 0.2 s to get here: two of them are too far apart to be one).
+-- the game. Resolves on the frame the final release completes so callers
+-- need not sleep blindly after calling it.
 function dbg.click(control, count, gap)
     count, gap = count or 1, gap or 0.15
-    for i = 1, count do
-        local at = (i - 1) * gap
-        TheGlobalInstance:DoTaskInTime(at, function() dbg.press(control, true) end)
-        TheGlobalInstance:DoTaskInTime(at + 2 * FRAMES, function() dbg.press(control, false) end)
-    end
-    return true
+    return dbg.defer(function(resolve)
+        if count <= 0 then
+            resolve(true, true)
+            return
+        end
+        for i = 1, count do
+            local at = (i - 1) * gap
+            local is_last = (i == count)
+            if at <= 0 then
+                dbg.press(control, true)
+            else
+                TheGlobalInstance:DoTaskInTime(at, function() dbg.press(control, true) end)
+            end
+            TheGlobalInstance:DoTaskInTime(at + 2 * FRAMES, function()
+                dbg.press(control, false)
+                if is_last then resolve(true, true) end
+            end)
+        end
+    end)
 end
 
 function dbg.state()
@@ -302,71 +315,97 @@ function dbg.host_world(name, dry, caves)
     -- servers of the one before: 37 worlds in a quarter of an hour, once.
     for _, screen in ipairs(TheFrontEnd.screenstack) do
         if screen.name == "ServerCreationScreen" or screen.name == "ServerSlotScreen"
-          or screen.name == "LaunchingServerPopup" then
+          or screen.name == "PlaystyleSelectScreen" or screen.name == "LaunchingServerPopup" then
             return false, "a world is being started already (" .. screen.name .. ")"
         end
+    end
+    if TheNet.GetChildProcessStatus ~= nil and TheNet:GetChildProcessStatus() ~= 0 then
+        return false, "child server process is still running"
     end
     local index = rawget(_G, "ShardSaveGameIndex")
     if index == nil or index.invalid then return false, "the save index is not loaded" end
     local folders = TheSim:GetSaveFiles()
     if type(folders) ~= "table" then return false, "the game did not list its save folders" end
+    -- Refresh ShardSaveGameIndex's cached slot map from live disk folders so a
+    -- slot deleted while at the menu cannot masquerade as an existing world.
+    index.slots = folders
+    if type(index.slot_cache) == "table" then
+        for k in pairs(index.slot_cache) do
+            if folders[k] == nil then index.slot_cache[k] = nil end
+        end
+    end
     if not Profile:SawNewHostPicker() then
         -- the game asks a first-time host how they mean to play, and remembers
         -- the answer in the player's profile: that is theirs to give
         return false, "this player has never hosted a world: host one by hand once"
     end
-    local slot, made = nil, false
+    local cloud_offset = rawget(_G, "CLOUD_SAVES_SAVE_OFFSET") or 100000
+    local matches = {}
     for _, candidate in ipairs(index:GetValidSlots()) do
-        local data = index:GetSlotServerData(candidate)
-        if data ~= nil and data.name == name then slot = candidate break end
+        if type(candidate) == "number" and candidate <= cloud_offset then
+            local data = index:GetSlotServerData(candidate)
+            if data ~= nil and data.name == name then matches[#matches + 1] = candidate end
+        end
     end
+    if #matches > 1 then
+        return false, "multiple save slots are named " .. tostring(name)
+    end
+    local slot, made = matches[1], false
+    local record = ""
     if slot == nil then
         -- Never a second world of this name. A slot this function made for it
         -- before and that the game does not list (its world was never
         -- finished) is a folder for a person to look at, not a reason to make
         -- another.
-        local record = ""
         TheSim:GetPersistentString(HOST_RECORD, function(ok, text) if ok and text then record = text end end)
         for line in string.gmatch(record, "[^\n]+") do
             local number, made_for = string.match(line, "^(%d+)=(.*)$")
-            if made_for == name and folders[tonumber(number)] ~= nil then
+            local num = tonumber(number)
+            if made_for == name and num ~= nil and folders[num] ~= nil and index:IsSlotEmpty(num) then
                 return false, "slot " .. number .. " was made for this name before and is not a world the game lists"
             end
         end
+        local failed = index.failed_slot_conversions or {}
         slot, made = 1, true
-        while folders[slot] ~= nil or index.slots[slot] ~= nil do slot = slot + 1 end
-        if not index:IsSlotEmpty(slot) then return false, "slot " .. slot .. " is not empty after all" end
-        if not dry then
-            TheSim:SetPersistentString(HOST_RECORD, record .. tostring(slot) .. "=" .. name .. "\n", false)
+        while folders[slot] ~= nil or index.slots[slot] ~= nil or failed[slot] ~= nil do
+            slot = slot + 1
         end
+        if not index:IsSlotEmpty(slot) then return false, "slot " .. slot .. " is not empty after all" end
     elseif (index:IsSlotMultiLevel(slot) and true or false) ~= caves then
         return false, "the slot named " .. tostring(name) .. (caves and " has no caves" or " has caves: its server is not this client")
     end
     if dry then return true, slot, made end
-    if made then
-        -- A new slot takes the server mods that are switched on at the moment
-        -- (those of the world hosted last). The rig's world has none; every
-        -- slot keeps its own list, so the player's worlds get theirs back when
-        -- they are opened.
-        for _, modname in ipairs(ModManager:GetEnabledServerModNames()) do
-            KnownModIndex:Disable(modname)
-        end
-    end
     -- the way a player gets there: the list of worlds, then "Host Game" for
     -- one of them (the second screen asks the first about the slot)
     local ServerSlotScreen = require("screens/redux/serverslotscreen")
     local ServerCreationScreen = require("screens/redux/servercreationscreen")
     local worlds = ServerSlotScreen(TheFrontEnd:GetActiveScreen())
+    -- On a 0-save profile ServerSlotScreen:OnBecomeActive synchronously pushes
+    -- PlaystyleSelectScreen; bypass that redirect during automated hosting.
+    local orig_become_active = worlds.OnBecomeActive
+    worlds.OnBecomeActive = function(self, ...)
+        if IsTableEmpty(index:GetValidSlots()) then
+            ServerSlotScreen._base.OnBecomeActive(self, ...)
+            return
+        end
+        return orig_become_active(self, ...)
+    end
     TheFrontEnd:PushScreen(worlds)
     local screen = ServerCreationScreen(worlds, slot)
     if made then
+        -- Disable server mods AFTER ServerCreationScreen constructs ModsTab
+        -- (which calls KnownModIndex:CacheSaveData()), so the player's own
+        -- saved server-mod toggles are preserved.
+        for _, modname in ipairs(ModManager:GetEnabledServerModNames()) do
+            KnownModIndex:Disable(modname)
+        end
         screen:OnNewGamePresetPicked("SURVIVAL_TOGETHER")
         -- caves or none as asked, whatever the player's own worlds start with
-        for index = 2, #screen.world_tabs do
-            if caves and index == 2 then
+        for tab_index = 2, #screen.world_tabs do
+            if caves and tab_index == 2 then
                 screen:SetSecondaryLevel(true)      -- what the "Add Caves" button does
             else
-                screen.world_tabs[index]:RemoveMultiLevel()
+                screen.world_tabs[tab_index]:RemoveMultiLevel()
             end
         end
     end
@@ -381,6 +420,10 @@ function dbg.host_world(name, dry, caves)
     -- the three warnings (offline, mods switched off, mods out of date) are
     -- for a player to read; the rig has nobody to read them
     screen:Create(true, true, true)
+    local top = TheFrontEnd:GetActiveScreen()
+    if made and (top == nil or top.name ~= "PopupDialogScreen") then
+        TheSim:SetPersistentString(HOST_RECORD, record .. tostring(slot) .. "=" .. name .. "\n", false)
+    end
     return true, slot, made
 end
 
@@ -395,10 +438,19 @@ end
 -- is the first that is a button: the warning that a server runs mods
 -- (networking.lua) has its "do not show again" checkbox first and "Continue"
 -- second; pressing "Continue" leaves the player's choice to be warned as it is.
-function dbg.dismiss(index)
+local DANGEROUS_DIALOG = { "delete", "erase", "overwrite", "reset", "rollback", "regenerate", "删除", "重置", "覆盖", "回档" }
+local SAFE_DIALOG = { "mod", "offline", "connect", "server", "disconnect", "timeout", "account", "login", "version", "warning", "模组", "离线", "连接", "服务器", "警告" }
+
+function dbg.dismiss(index, safe_only)
     local screen = TheFrontEnd:GetActiveScreen()
     local menu = screen ~= nil and screen.dialog ~= nil and screen.dialog.actions or nil
     local button = menu ~= nil and menu.items ~= nil and menu.items[index or 1] or nil
+    local clickable = 0
+    if menu ~= nil and menu.items ~= nil then
+        for i = 1, #menu.items do
+            if menu.items[i].onclick ~= nil then clickable = clickable + 1 end
+        end
+    end
     if index == nil and menu ~= nil and menu.items ~= nil then
         button = nil
         for i = 1, #menu.items do
@@ -407,8 +459,26 @@ function dbg.dismiss(index)
     end
     if button == nil or button.onclick == nil then return false, "no dialog with buttons on top" end
     local ui = dbg.ui()
+    local joined = table.concat(ui.texts or {}, " | ")
+    if safe_only then
+        local lower = string.lower(joined)
+        for _, word in ipairs(DANGEROUS_DIALOG) do
+            if string.find(lower, word, 1, true) then
+                return false, "refused to auto-dismiss dialog: " .. joined
+            end
+        end
+        if clickable > 1 then
+            local matched = false
+            for _, word in ipairs(SAFE_DIALOG) do
+                if string.find(lower, word, 1, true) then matched = true break end
+            end
+            if not matched then
+                return false, "refused to auto-dismiss unknown multi-button dialog: " .. joined
+            end
+        end
+    end
     button.onclick()
-    return true, table.concat(ui.texts or {}, " | ")
+    return true, joined
 end
 
 function dbg.autospawn(character)
@@ -505,11 +575,24 @@ function dbg.lit(ent)
             + (highlight.base_add_colour_blue or 0) > 0
 end
 
-local light_watch
+function dbg.stop_watches()
+    if dbg._light_watch ~= nil then
+        if dbg._light_watch.task ~= nil then dbg._light_watch.task:Cancel() end
+        dbg._light_watch = nil
+    end
+    if dbg._anim_watch ~= nil then
+        if dbg._anim_watch.task ~= nil then dbg._anim_watch.task:Cancel() end
+        dbg._anim_watch = nil
+    end
+    return true
+end
+
 function dbg.light_watch(ids, tag, loot, radius)
-    if light_watch ~= nil then light_watch.task:Cancel() end
+    if dbg._light_watch ~= nil and dbg._light_watch.task ~= nil then dbg._light_watch.task:Cancel() end
     local wanted = {}
     for _, prefab in ipairs(loot or {}) do wanted[prefab] = true end
+    local active_ids, seen_id = {}, {}
+    for _, id in ipairs(ids or {}) do active_ids[#active_ids + 1] = id end
     local watch = { done_lit = 0, todo_dark = 0, loot_dark = 0, targets_lit = 0, loot_lit = 0, samples = 0 }
     local since, seen = setmetatable({}, { __mode = "k" }), setmetatable({}, { __mode = "k" })
     local function note(ent, wrong, field, now)
@@ -521,17 +604,26 @@ function dbg.light_watch(ids, tag, loot, radius)
         if now - since[ent] > watch[field] then watch[field] = now - since[ent] end
     end
     watch.task = ThePlayer:DoPeriodicTask(0, function()
+        if ThePlayer == nil or not ThePlayer:IsValid() then
+            if watch.task ~= nil then watch.task:Cancel() end
+            return
+        end
         local now = GetTime()
         watch.samples = watch.samples + 1
-        for _, id in ipairs(ids) do
+        for i = #active_ids, 1, -1 do
+            local id = active_ids[i]
             local ent = dbg.by_id(id)
             if ent ~= nil then
+                seen_id[id] = true
                 local lit, todo = dbg.lit(ent), ent:HasTag(tag)
                 if lit and not seen[ent] then
                     seen[ent] = true
                     watch.targets_lit = watch.targets_lit + 1
                 end
                 note(ent, lit ~= todo, todo and "todo_dark" or "done_lit", now)
+            elseif seen_id[id] then
+                -- Network IDs are never reused: once a watched target vanishes, stop scanning Ents for it.
+                table.remove(active_ids, i)
             end
         end
         if next(wanted) ~= nil then
@@ -548,15 +640,15 @@ function dbg.light_watch(ids, tag, loot, radius)
             end
         end
     end)
-    light_watch = watch
+    dbg._light_watch = watch
     return true
 end
 
 function dbg.light_report()
-    local watch = light_watch
+    local watch = dbg._light_watch
     if watch == nil then return nil end
-    watch.task:Cancel()
-    light_watch = nil
+    if watch.task ~= nil then watch.task:Cancel() end
+    dbg._light_watch = nil
     return { done_lit = watch.done_lit, todo_dark = watch.todo_dark, loot_dark = watch.loot_dark,
         targets_lit = watch.targets_lit, loot_lit = watch.loot_lit, samples = watch.samples }
 end
@@ -576,9 +668,8 @@ end
 -- Lag Compensation on). A start is the animation showing after another one,
 -- or its time jumping back to the beginning. Every start is logged, so the
 -- timeline shows it among the clicks and the server's performs.
-local anim_watch
 function dbg.anim_watch(name)
-    if anim_watch ~= nil then anim_watch.task:Cancel() end
+    if dbg._anim_watch ~= nil and dbg._anim_watch.task ~= nil then dbg._anim_watch.task:Cancel() end
     local watch = { starts = 0, frames = 0, showing = false, time = 0 }
     watch.task = ThePlayer:DoPeriodicTask(0, function(inst)
         local showing = inst.AnimState:IsCurrentAnimation(name)
@@ -592,15 +683,15 @@ function dbg.anim_watch(name)
         end
         watch.showing, watch.time = showing, time
     end)
-    anim_watch = watch
+    dbg._anim_watch = watch
     return true
 end
 
 function dbg.anim_report()
-    local watch = anim_watch
+    local watch = dbg._anim_watch
     if watch == nil then return nil end
-    watch.task:Cancel()
-    anim_watch = nil
+    if watch.task ~= nil then watch.task:Cancel() end
+    dbg._anim_watch = nil
     return { starts = watch.starts, frames = watch.frames }
 end
 

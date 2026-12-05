@@ -18,11 +18,12 @@ import argparse
 import asyncio
 import base64
 import hashlib
+import inspect
 import json
 import sys
 from pathlib import Path
 
-import websockets
+import websockets  # websockets >= 14 supports proxy=None (also falls back cleanly on older versions)
 
 from .config import CFG, ROOT, path_of
 from .live_status import status_path
@@ -53,36 +54,65 @@ def settings() -> dict:
     }
 
 
+TIMEOUT = 10.0
+
+
 class Obs:
     def __init__(self, socket):
         self.socket = socket
         self.next_id = 0
 
     @classmethod
-    async def connect(cls, url: str, password: str | None):
-        socket = await websockets.connect(url, max_size=None, proxy=None)
-        hello = json.loads(await socket.recv())["d"]
-        identify = {"rpcVersion": 1}
-        auth = hello.get("authentication")
-        if auth:
-            if not password:
-                raise SystemExit("OBS wants a password and none was found in its config")
-            secret = base64.b64encode(hashlib.sha256((password + auth["salt"]).encode()).digest()).decode()
-            identify["authentication"] = base64.b64encode(
-                hashlib.sha256((secret + auth["challenge"]).encode()).digest()).decode()
-        await socket.send(json.dumps({"op": 1, "d": identify}))
-        message = json.loads(await socket.recv())
+    async def connect(cls, url: str, password: str | None, timeout: float = TIMEOUT):
+        kwargs: dict = {"max_size": None}
+        if "proxy" in inspect.signature(websockets.connect).parameters:
+            kwargs["proxy"] = None
+        try:
+            socket = await asyncio.wait_for(websockets.connect(url, **kwargs), timeout=timeout)
+        except asyncio.TimeoutError:
+            raise SystemExit(f"OBS did not connect at {url} within {timeout:g}s") from None
+        try:
+            hello = json.loads(await asyncio.wait_for(socket.recv(), timeout=timeout))["d"]
+            identify = {"rpcVersion": 1}
+            auth = hello.get("authentication")
+            if auth:
+                if not password:
+                    raise SystemExit("OBS wants a password and none was found in its config")
+                secret = base64.b64encode(hashlib.sha256((password + auth["salt"]).encode()).digest()).decode()
+                identify["authentication"] = base64.b64encode(
+                    hashlib.sha256((secret + auth["challenge"]).encode()).digest()).decode()
+            await asyncio.wait_for(socket.send(json.dumps({"op": 1, "d": identify})), timeout=timeout)
+            message = json.loads(await asyncio.wait_for(socket.recv(), timeout=timeout))
+        except asyncio.TimeoutError:
+            await socket.close()
+            raise SystemExit(f"OBS handshake timed out after {timeout:g}s") from None
+        except Exception:
+            await socket.close()
+            raise
         if message.get("op") != 2:
+            await socket.close()
             raise SystemExit(f"OBS did not accept the connection: {message}")
         return cls(socket)
 
-    async def call(self, kind: str, data: dict | None = None, check: bool = True) -> dict:
+    async def call(self, kind: str, data: dict | None = None, check: bool = True,
+                   timeout: float = TIMEOUT) -> dict:
         self.next_id += 1
         request_id = str(self.next_id)
-        await self.socket.send(json.dumps({"op": 6, "d": {"requestType": kind, "requestId": request_id,
-                                                          "requestData": data or {}}}))
+        await asyncio.wait_for(
+            self.socket.send(json.dumps({"op": 6, "d": {"requestType": kind, "requestId": request_id,
+                                                        "requestData": data or {}}})),
+            timeout=timeout,
+        )
+        deadline = asyncio.get_running_loop().time() + timeout
         while True:
-            message = json.loads(await self.socket.recv())
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise SystemExit(f"OBS did not answer {kind} within {timeout:g}s")
+            try:
+                raw = await asyncio.wait_for(self.socket.recv(), timeout=remaining)
+            except asyncio.TimeoutError:
+                raise SystemExit(f"OBS did not answer {kind} within {timeout:g}s") from None
+            message = json.loads(raw)
             if message.get("op") == 7 and message["d"].get("requestId") == request_id:
                 status = message["d"]["requestStatus"]
                 if check and not status.get("result"):

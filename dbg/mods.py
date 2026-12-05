@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -68,9 +69,11 @@ def rsync_changes(sources: list[str], dest: Path, cwd: Path) -> list[str]:
 
 def validate(spec: dict, files: list[str]) -> None:
     repo = spec["repo"]
+    luac = shutil.which("luac5.1") or "luac"
+    lua_bin = shutil.which("lua5.1") or "lua"
     lua_files = [f for f in files if f.endswith(".lua") and (repo / f).exists()]
     if lua_files:
-        result = run(["luac", "-p", *lua_files], cwd=repo)
+        result = run([luac, "-p", *lua_files], cwd=repo)
         if result.returncode != 0:
             raise SyncError("syntax error:\n" + result.stdout.strip())
     if "modinfo.lua" in files:
@@ -78,7 +81,7 @@ def validate(spec: dict, files: list[str]) -> None:
             handle.write(MODINFO_CHECK)
             checker = handle.name
         try:
-            result = run(["lua", checker, str(repo / "modinfo.lua"), spec["modname"]])
+            result = run([lua_bin, checker, str(repo / "modinfo.lua"), spec["modname"]])
         finally:
             os.unlink(checker)
         if result.returncode != 0:
@@ -100,8 +103,12 @@ def sync(spec: dict) -> list[str]:
     Returns every file the running game has not loaded yet."""
     repo = spec["repo"]
     release = [p for p in spec["release"] if (repo / p).exists()]
+    if not release:
+        raise SyncError(f"none of the configured release paths exist in {repo}")
     preview = run(["rsync", "-a", "--checksum", "--delete", "--dry-run", "--out-format=%i|%n", *release,
                    str(spec["dist"]) + "/"], cwd=repo)
+    if preview.returncode != 0:
+        raise SyncError("rsync preview failed:\n" + preview.stdout)
     touched = [line.partition("|")[2] for line in preview.stdout.splitlines()
                if len(line) > 1 and line[1] == "f"]
     validate(spec, touched)
@@ -142,8 +149,11 @@ def client_roles(dbg, in_world: bool = True) -> list[str]:
 
 def hot_reload(dbg, spec: dict) -> tuple[bool, str]:
     """Rebuild the mod's engine in every client that runs it."""
+    reload_code = spec.get("reload")
+    if not reload_code:
+        return False, "mod manifest has no 'reload' snippet; use `dst-debugger reload`"
     has_mod = f"return dbg.mod({json.dumps(spec['modname'])}) ~= nil"
-    code = f"return dbg.modeval({json.dumps(spec['modname'])}, {json.dumps(spec['reload'])})"
+    code = f"return dbg.modeval({json.dumps(spec['modname'])}, {json.dumps(reload_code)})"
     notes = []
     for role in client_roles(dbg) or ["client"]:
         if role != "client" and dbg.eval(role, has_mod, timeout=5).get("values") != [True]:
@@ -162,6 +172,8 @@ def hot_reload(dbg, spec: dict) -> tuple[bool, str]:
 
 def wait_joined(dbg, old_boots: dict, timeout: float) -> bool:
     """Until every client that was in the world is back in it with a new Lua state."""
+    if not old_boots:
+        return False
     deadline = time.time() + timeout
     while time.time() < deadline:
         status = dbg.status()
@@ -172,6 +184,19 @@ def wait_joined(dbg, old_boots: dict, timeout: float) -> bool:
                     and status["joined_roles"].get(role)):
                 back += 1
         if back == len(old_boots):
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def wait_server_reloaded(dbg, old_boot: str | None, timeout: float) -> bool:
+    """When no clients were in the world during reload, wait for the master shard to restart."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        session = dbg.session("server")
+        if (session and session["alive"] and session["ready"]
+                and session["state"].get("phase") == "world"
+                and session["boot"] != old_boot):
             return True
         time.sleep(0.2)
     return False
@@ -189,6 +214,8 @@ def client_boot(dbg) -> str | None:
 
 def world_reload(dbg, save: bool) -> tuple[bool, str]:
     boot = client_boots(dbg)
+    master = dbg.session("server")
+    master_boot = master["boot"] if master else None
     if save:
         dbg.call("master", "TheWorld:PushEvent('ms_save') return true", timeout=10)
         time.sleep(1.0)
@@ -196,9 +223,13 @@ def world_reload(dbg, save: bool) -> tuple[bool, str]:
     # (the master's to ask, also with the players in the caves: it saves and rolls back every shard)
     dbg.call("master", "if TheNet:IsDedicated() then TheNet:SendWorldRollbackRequestToServer(0) else c_reset() end "
                        "return true", timeout=10)
-    if not wait_joined(dbg, boot, 120):
-        return False, "not every client came back within 120s"
-    return True, f"world reloaded ({len(boot)} client(s) back)"
+    if boot:
+        if not wait_joined(dbg, boot, 120):
+            return False, "not every client came back within 120s"
+        return True, f"world reloaded ({len(boot)} client(s) back)"
+    if not wait_server_reloaded(dbg, master_boot, 120):
+        return False, "server did not come back within 120s"
+    return True, "world reloaded (no clients in world)"
 
 
 def rejoin(dbg) -> tuple[bool, str]:

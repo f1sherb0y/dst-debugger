@@ -18,8 +18,8 @@ In host mode there is no dedicated server and no network namespace: client 1 hos
 - The player's own saves are left alone. Three checks see to it:
   1. It acts only on the main menu (`MultiplayerMainScreen`) with a valid save index. While a world is generated (another Lua state, with an empty index) the client reports `phase=loading` and is not asked again.
   2. A slot with caves or with anything in it is refused. `dbg.host_world(name, true)` is a dry run.
-  3. `up --host` takes checksums of the settings files of every other slot before it starts and compares them once the world is up; a world of another name or any changed file makes the client leave **without saving**, with an error.
-- Pop-ups on the main menu (a daily gift) are not opened.
+  3. `up --host` records the expected slot (or that a new slot must be created) and takes checksums of every save slot's settings files before it starts, then verifies the loaded slot and world name once up: a new world must never land in a slot that already had files, an existing world must match the expected slot, and any other changed file makes the client leave **without saving**, with an error. If the client is already inside a player's own world, `up --host` refuses instead of disconnecting it.
+- Pop-ups on the main menu (a daily gift) are not opened, and automatic dialog dismissal only accepts known connection/mod notices.
 
 ## What differs from normal mode
 
@@ -30,7 +30,7 @@ In host mode there is no dedicated server and no network namespace: client 1 hos
 | Network profiles, `predict` | Do not apply: there is no link and a host does not predict. `run` is always `predict=- net=host`; `--net`, `--predict` and `--mods` are ignored |
 | Clients | Client 1 only (no relay for others to come through) |
 | `reload` | Reloads the world with `c_reset()` |
-| `t.lines(..)` | The host's own trace lines (`[t] ..`) are given a second time with the role `S`, so a scenario that asks what the server performed needs no change |
+| `t.lines(..)` | The host's own trace lines (`[t] ..`) and rig hook logs (`[dst-debugger] ..`) are given a second time with the role `S`, so a scenario that asks what the server logged needs no change |
 | `t.become(..)` | The world stands still while the character changes; the pace measurement is reset afterwards |
 
 ## Scenarios
